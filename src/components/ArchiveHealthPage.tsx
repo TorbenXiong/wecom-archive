@@ -1,9 +1,13 @@
-import { useEffect, useState } from "react";
-import { ArrowUpRight, CircleHelp, LoaderCircle, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
+import { useEffect, useEffectEvent, useState } from "react";
+import { Activity, ArrowUpRight, CircleHelp, LoaderCircle, RefreshCw, ShieldCheck, TriangleAlert } from "lucide-react";
 import { getArchiveHealth, startArchiveHealthCheck, ServerApiError, type ArchiveHealth, type TaskHistoryRecord } from "../lib/server-api";
 
 export function ArchiveHealthPage({ token, onOpenTasks }: { token: string; onOpenTasks: () => void }) {
   const [health, setHealth] = useState<ArchiveHealth>();
+  const [verification, setVerification] = useState<{ token: string; record?: TaskHistoryRecord | null }>();
+  const latest = verification?.token === token ? verification.record : undefined;
+  const running = Boolean(latest && isActive(latest));
+  const shouldRetryRead = useEffectEvent(() => running);
   const [error, setError] = useState("");
   const [startError, setStartError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -16,24 +20,29 @@ export function ArchiveHealthPage({ token, onOpenTasks }: { token: string; onOpe
         const next = await getArchiveHealth(token, controller.signal);
         if (controller.signal.aborted) return;
         setHealth(next); setError("");
-        if (next.latestVerification && isActive(next.latestVerification)) timer = setTimeout(() => void load(), 3000);
+        setVerification({ token, record: next.latestVerification });
+        if (!next.latestVerification || !isActive(next.latestVerification)) return;
       } catch (reason) {
-        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "无法读取归档状态。");
+        if (controller.signal.aborted) return;
+        setError(reason instanceof Error ? reason.message : "无法读取归档状态。");
+        if (!shouldRetryRead()) return;
       }
+      timer = setTimeout(() => void load(), 3000);
     };
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [token, refresh]);
   const run = async () => {
     setBusy(true); setStartError("");
-    try { await startArchiveHealthCheck(token); }
+    try {
+      const record = await startArchiveHealthCheck(token);
+      setVerification({ token, record });
+    }
     catch (reason) {
       setStartError(reason instanceof ServerApiError ? reason.message : "校验状态未确认，请先在任务中心核对。");
     } finally { setBusy(false); setRefresh((value) => value + 1); }
   };
-  const latest = health?.latestVerification;
   const result = latest?.verification;
-  const running = Boolean(latest && isActive(latest));
   const stale = Boolean(result && result.revision !== health?.revision);
   const fileIssues = result ? result.missingFiles + result.damagedFiles + result.unreadableFiles : 0;
   const tone = running || stale ? "neutral" : result ? !result.databaseOk || fileIssues > 0 ? "warning" : "success" : latest ? "warning" : "neutral";
@@ -41,10 +50,13 @@ export function ArchiveHealthPage({ token, onOpenTasks }: { token: string; onOpe
   const title = running ? "正在校验" : result ? !result.databaseOk ? "发现数据库异常" : fileIssues > 0 ? "发现 " + fileIssues + " 项附件异常" : stale ? "归档有更新，建议重新校验" : "最近校验通过" : latest?.status === "unknown" ? "上次校验结果待核对" : latest?.status === "failed" ? "上次校验未完成" : "尚未执行完整校验";
   const subtitle = running ? "可离开此页，结果将自动保存" : result ? (result.databaseOk ? "数据库正常 · " : "") + "已检查 " + result.checkedMedia + " 项归档附件" + (stale && (!result.databaseOk || fileIssues > 0) ? " · 归档已有更新" : "") : latest ? "可查看任务记录，或重新校验" : "检查数据库与已采集附件的完整性";
 
-  return <main className="operations-page" aria-label="归档健康">
-    <div className="operations-content">
-      <header className="operations-heading operations-page-heading">
-        <h1>归档健康</h1>
+  return <main className="full-page workspace-panel-page operations-page" aria-label="归档健康">
+    <div className="workspace-panel">
+      <header className="workspace-panel-heading operations-page-heading">
+        <div className="operations-title">
+          <span className="workspace-heading-icon" aria-hidden="true"><Activity size={22} /></span>
+          <h1>归档健康</h1>
+        </div>
         <div className="operations-actions">
           <button className="secondary-button" onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={14} />刷新状态</button>
           <button className="primary-button" disabled={busy || running} onClick={() => void run()}>{busy || running ? <LoaderCircle className="spin" size={15} /> : <ShieldCheck size={15} />}{busy ? "正在登记…" : running ? "校验中…" : "开始完整校验"}</button>
