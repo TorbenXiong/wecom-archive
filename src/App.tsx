@@ -7,7 +7,7 @@ import { MessageTimeline } from "./components/MessageTimeline";
 import { Navigation } from "./components/Navigation";
 import { ArchiveHealthPage } from "./components/ArchiveHealthPage";
 import { TaskCenterPage } from "./components/TaskCenterPage";
-import { CustomSourceRootDialog, ExportDialog, LocalCollectionDialog, LocalCollectionSetupDialog, ServerAccessGate, Toast, type ExportSelection } from "./components/Overlays";
+import { CustomSourceRootDialog, ExportDialog, LocalCollectionSetupDialog, ServerAccessGate, Toast, type ExportSelection } from "./components/Overlays";
 import { SettingsPage } from "./components/SettingsPage";
 import { ServerConfigPage } from "./components/ServerConfigPage";
 import type { ConversationSummary, ExportFormat, ExportScope, MessageItem, ParticipantItem } from "./domain/types";
@@ -273,11 +273,6 @@ export default function App() {
     setShowLocalCollectionSetup(true);
   };
 
-  const openLocalCollectionFromConversation = () => {
-    setSection("server-config");
-    openLocalCollectionSetup();
-  };
-
   const recheckArchiveTask = async (kind: ArchiveTaskKind) => {
     const id = kind === "import" ? pendingImport : pendingCollection;
     if (!token || !id || (kind === "import" ? importing : collectingLocal)) return;
@@ -302,14 +297,15 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!token || (!collectingLocal && !collectionProgress.running)) return;
+    if (!token || !collectingLocal || pendingCollection) return;
     const controller = new AbortController();
     let polling = false;
     const refreshProgress = async () => {
       if (polling) return;
       polling = true;
       try {
-        setCollectionProgress(await getLocalCollectionProgress(token, controller.signal));
+        const progress = await getLocalCollectionProgress(token, controller.signal);
+        if (!controller.signal.aborted && progress.running) setCollectionProgress(progress);
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
       } finally {
@@ -322,7 +318,7 @@ export default function App() {
       controller.abort();
       window.clearInterval(interval);
     };
-  }, [collectingLocal, collectionProgress.running, token]);
+  }, [collectingLocal, pendingCollection, token]);
 
   const showExportCompleted = (result: ServerExportResult, label: string) => {
     if (!token) return;
@@ -476,23 +472,32 @@ export default function App() {
   </div>;
   if (!token) return <ServerAccessGate onConnect={connect} />;
 
+  const collectionPercent = Math.max(0, Math.min(100, Math.round(collectionProgress.percent)));
   return <div className="app-shell">
     <div className={section === "local-export" ? "workspace-grid local-export-mode" : isFullPageSection ? "workspace-grid settings-mode" : !superAdminEnabled || !selectedConversation.isGroup ? "workspace-grid no-detail" : detailCollapsed ? "workspace-grid detail-collapsed" : "workspace-grid"}>
       <Navigation active={section} onSelect={setSection} />
       {section === "archive-health" ? <ArchiveHealthPage token={token} onOpenTasks={() => setSection("tasks")} /> : section === "tasks" ? <TaskCenterPage token={token} superAdminEnabled={superAdminEnabled} /> : section === "server-config" ? <ServerConfigPage token={token} onTokenChanged={setToken} localCollectionAvailable={summary.local_collection_available} collectingLocal={collectingLocal || Boolean(pendingCollection)} onOpenLocalCollection={openLocalCollectionSetup} /> : section === "settings" ? <SettingsPage token={token} superAdminEnabled={superAdminEnabled} onSuperAdminChange={setSuperAdminEnabled} /> : section === "local-export" ? <LocalExportPage token={token} onCompleted={(result) => showExportCompleted(result, "本机导出完成")} onFailed={(error) => setToast({ message: error instanceof Error ? error.message : "本机导出失败。", tone: "error" })} /> : <>
-        <ConversationList token={token} conversations={conversations} paging={conversationPaging} selectedId={selectedId} messageSortAscending={messageSortAscending} superAdminEnabled={superAdminEnabled} collectedUsers={collectedUsers} onSelect={(id) => { selectedConversationOverride.current = conversations.find((item) => item.id === id); setTargetMessageId(undefined); setSelectedId(id); }} onOpenSearchResult={openSearchResult} onExport={() => setShowExport(true)} localCollectionAvailable={summary.local_collection_available} collectingLocal={collectingLocal || Boolean(pendingCollection)} onOpenLocalCollection={openLocalCollectionFromConversation} importing={importing || Boolean(pendingImport)} onImport={(file) => void importPackage(file)} />
+        <ConversationList token={token} conversations={conversations} paging={conversationPaging} selectedId={selectedId} messageSortAscending={messageSortAscending} superAdminEnabled={superAdminEnabled} collectedUsers={collectedUsers} onSelect={(id) => { selectedConversationOverride.current = conversations.find((item) => item.id === id); setTargetMessageId(undefined); setSelectedId(id); }} onOpenSearchResult={openSearchResult} onExport={() => setShowExport(true)} localCollectionAvailable={summary.local_collection_available} collectingLocal={collectingLocal || Boolean(pendingCollection)} onOpenLocalCollection={openLocalCollectionSetup} importing={importing || Boolean(pendingImport)} onImport={(file) => void importPackage(file)} />
         {superAdminEnabled ? <MessageTimeline token={token} conversation={selectedConversation} messages={messages} participants={participants} sortAscending={messageSortAscending} onSortChange={(ascending) => { setMessageSortAscending(ascending); setMessagePage(0); }} status={messageStatus} targetMessageId={targetMessageId} onTargetLocated={() => setTargetMessageId(undefined)} onLocateQuote={openQuotedMessage} pageIndex={messagePage} pageSize={messagePageSize} totalMessages={messageTotal} totalPages={Math.max(1, Math.ceil(messageTotal / messagePageSize))} onPageSizeChange={(size) => setMessagePageSize(size)} onPageChange={(page) => setMessagePage(page)} onPreviousPage={() => setMessagePage((current) => Math.max(0, current - 1))} onNextPage={() => setMessagePage((current) => current + 1)} /> : <main className="content-gate"><ShieldCheck size={28} /><h2>会话内容已隐藏</h2></main>}
         {superAdminEnabled && selectedConversation.isGroup && <DetailPanel conversation={selectedConversation} participants={participants} messages={messages} collapsed={detailCollapsed} onToggleCollapsed={() => setDetailCollapsed((current) => !current)} />}
       </>}
     </div>
-    <footer className="status-bar"><span>已归档 {summary.message_count.toLocaleString("zh-CN")} 条消息 · {summary.media_count.toLocaleString("zh-CN")} 项媒体 · {summary.conversation_count.toLocaleString("zh-CN")} 个会话</span><span><i />受控访问 · 审计已启用</span></footer>
+    <footer className="status-bar">
+      <span>已归档 {summary.message_count.toLocaleString("zh-CN")} 条消息 · {summary.media_count.toLocaleString("zh-CN")} 项媒体 · {summary.conversation_count.toLocaleString("zh-CN")} 个会话</span>
+      {collectingLocal && !pendingCollection && <div className="collection-status" role="status" aria-label="本机采集任务状态" title={collectionProgress.detail}>
+        <strong>后台采集</strong>
+        <span>{collectionProgress.stage}</span>
+        <progress aria-label="本机采集进度" max={100} value={collectionPercent} />
+        <span>{collectionPercent}%</span>
+      </div>}
+      <span><i />受控访问 · 审计已启用</span>
+    </footer>
      {showExport && superAdminEnabled && <ExportDialog token={token} conversationPaging={conversationPaging} scope={scope} format={format} dataRedaction={exportDataRedaction} simplify={exportSimplify} pretty={exportPretty} conversationOrder={exportConversationOrder} messageOrder={exportMessageOrder} onConversationOrderChange={setExportConversationOrder} onMessageOrderChange={setExportMessageOrder} onSimplifyChange={setExportSimplify} onPrettyChange={setExportPretty} conversations={conversations} selectedConversationId={selectedId} onScopeChange={setScope} onFormatChange={setFormat} onDataRedactionChange={setExportDataRedaction} messageCount={scope === "entire_archive" || scope === "date_range" ? summary.message_count : scope === "current_filter" ? messages.length : scope === "selected_conversations" ? 0 : selectedConversation.messageCount} mediaCount={scope === "entire_archive" || scope === "date_range" ? summary.media_count : scope === "current_filter" ? messages.filter((message) => message.attachment).length : selectedConversation.mediaCount} onOpenDirectoryFailed={(error) => setToast({ message: error instanceof Error ? error.message : "无法打开导出目录。", tone: "error" })} onClose={() => setShowExport(false)} onConfirm={async (selection: ExportSelection, signal, onProgress, taskId) => { const result = await createServerExport(token, { scope, format, conversationId: selectedId || undefined, conversationIds: selection.conversationIds, startDate: selection.startDate, endDate: selection.endDate, dataRedaction: exportDataRedaction, simplify: exportSimplify, pretty: exportPretty, conversationOrder: exportConversationOrder, messageOrder: exportMessageOrder }, signal, onProgress, taskId); setShowExport(false); showExportCompleted(result, "服务端导出完成"); }} />}
     {showLocalCollectionSetup && !collectingLocal && <LocalCollectionSetupDialog dataRedaction={localCollectionDataRedaction} onDataRedactionChange={setLocalCollectionDataRedaction} onClose={() => setShowLocalCollectionSetup(false)} onCollect={(includeMedia) => { setShowLocalCollectionSetup(false); void collectLocal(includeMedia); }} />}
     {customRootIssue && !collectingLocal && <CustomSourceRootDialog message={customRootIssue.message} initialRoot={customRootIssue.attemptedRoot ?? ""} onClose={() => setCustomRootIssue(null)} onRetry={(root) => { void collectLocal(customRootIssue.includeMedia, root); }} />}
-    {collectingLocal && <LocalCollectionDialog progress={collectionProgress} />}
     <div className="archive-task-status-list">
       {importProgress && <ArchiveTaskStatus progress={importProgress} uncertain={Boolean(pendingImport)} checking={importing && Boolean(pendingImport)} onRecheck={() => void recheckArchiveTask("import")} onDismiss={() => { setPendingImport(undefined); setImportProgress(undefined); }} />}
-      {collectionTask && pendingCollection && !collectingLocal && <ArchiveTaskStatus progress={collectionTask} uncertain checking={false} onRecheck={() => void recheckArchiveTask("collection")} onDismiss={() => { setPendingCollection(undefined); setCollectionTask(undefined); }} />}
+      {collectionTask && pendingCollection && <ArchiveTaskStatus progress={collectionTask} uncertain checking={collectingLocal} onRecheck={() => void recheckArchiveTask("collection")} onDismiss={() => { setPendingCollection(undefined); setCollectionTask(undefined); }} />}
     </div>
     {toast && <Toast tone={toast.tone} actionLabel={toast.actionLabel} onAction={toast.onAction} onClose={() => setToast(undefined)}>{toast.message}</Toast>}
   </div>;

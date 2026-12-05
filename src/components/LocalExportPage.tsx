@@ -41,9 +41,9 @@ export function LocalExportPage({ token, onCompleted, onFailed }: LocalExportPag
     }
   };
 
-  return <main className="full-page local-export-page">
-    <section className="local-export-card">
-      <div className="local-export-card-heading"><span className="local-export-icon"><FileDown size={22} /></span><div><h2>快速导出本机记录</h2></div><ExportDirectoryButton token={token} onFailed={onFailed} /></div>
+  return <main className="full-page workspace-panel-page local-export-page">
+    <section className="workspace-panel local-export-card">
+      <div className="workspace-panel-heading local-export-card-heading"><span className="workspace-heading-icon" aria-hidden="true"><FileDown size={22} /></span><div><h2>快速导出本机记录</h2></div><ExportDirectoryButton token={token} onFailed={onFailed} /></div>
       <div className="local-export-options">
         <fieldset><legend>导出格式</legend><div className="format-grid">{(["json", "csv", "html", "md"] as ExportFormat[]).map((item) => <button className={format === item ? "selected" : ""} key={item} type="button" onClick={() => setFormat(item)}><span>{format === item && <Check size={15} />}{item.toUpperCase()}</span></button>)}</div></fieldset>
         <div className="local-export-config-row">

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, ChevronDown, FileDown, FolderOpen, HardDriveDownload, ListChecks, RefreshCw, Square, Upload } from "lucide-react";
-import { cancelServerExport, getTaskHistory, openExportDirectory, type TaskHistoryPage, type TaskHistoryRecord } from "../lib/server-api";
+import { cancelServerExport, getTaskHistory, openExportDirectory, TASK_HISTORY_PAGE_SIZE, type TaskHistoryPage, type TaskHistoryRecord } from "../lib/server-api";
 import { isActive, time } from "./ArchiveHealthPage";
 
 const kinds: Record<string, string> = { import: "归档导入", collection: "本机采集", collector_upload: "采集端上传", export: "归档导出", local_export: "本机导出", health_check: "归档校验" };
@@ -24,10 +24,19 @@ export function TaskCenterPage({ token, superAdminEnabled }: { token: string; su
       try {
         const next = await getTaskHistory(token, { kind, status, offset }, controller.signal);
         if (controller.signal.aborted) return;
-        setPage(next); setError("");
+        setError("");
+        if (offset > 0 && offset >= next.total) {
+          const lastPage = Math.max(0, Math.ceil(next.total / TASK_HISTORY_PAGE_SIZE) - 1);
+          setPage(undefined);
+          setExpandedId(undefined);
+          setOffset(lastPage * TASK_HISTORY_PAGE_SIZE);
+          return;
+        }
+        setPage(next);
       } catch (reason) {
         if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "任务历史读取失败。");
-      } finally { if (!controller.signal.aborted) timer = setTimeout(() => void load(), 5000); }
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => void load(), 5000);
     };
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
@@ -40,10 +49,14 @@ export function TaskCenterPage({ token, superAdminEnabled }: { token: string; su
   };
   const resetView = () => { setPage(undefined); setExpandedId(undefined); };
   const changePage = (next: number) => { resetView(); setOffset(next); };
-  return <main className="operations-page" aria-label="任务中心">
-    <div className="operations-content">
-      <header className="operations-heading operations-page-heading">
-        <div className="operations-title"><h1>任务中心</h1>{page && <span className="operations-count">{page.total.toLocaleString("zh-CN")} 项</span>}</div>
+  return <main className="full-page workspace-panel-page operations-page" aria-label="任务中心">
+    <div className="workspace-panel">
+      <header className="workspace-panel-heading operations-page-heading">
+        <div className="operations-title">
+          <span className="workspace-heading-icon" aria-hidden="true"><ListChecks size={22} /></span>
+          <h1>任务中心</h1>
+          {page && <span className="operations-count">{page.total.toLocaleString("zh-CN")} 项</span>}
+        </div>
         <div className="operations-actions"><span className="operations-live"><i />自动更新</span><button className="secondary-button" onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={14} />刷新任务</button></div>
       </header>
       <div className="operations-filters">
@@ -89,9 +102,12 @@ export function TaskCenterPage({ token, superAdminEnabled }: { token: string; su
             </article>;
           })}
         </div>}
-        {page.total > 50 && <div className="operations-pagination"><button className="secondary-button" disabled={offset === 0} onClick={() => changePage(Math.max(0, offset - 50))}>上一页</button><span>{Math.floor(offset / 50) + 1} / {Math.ceil(page.total / 50)}</span><button className="secondary-button" disabled={offset + 50 >= page.total} onClick={() => changePage(offset + 50)}>下一页</button></div>}
+        {page.total > TASK_HISTORY_PAGE_SIZE && <div className="operations-pagination">
+          <button className="secondary-button" disabled={offset === 0} onClick={() => changePage(offset - TASK_HISTORY_PAGE_SIZE)}>上一页</button>
+          <span>{Math.floor(offset / TASK_HISTORY_PAGE_SIZE) + 1} / {Math.ceil(page.total / TASK_HISTORY_PAGE_SIZE)}</span>
+          <button className="secondary-button" disabled={offset + TASK_HISTORY_PAGE_SIZE >= page.total} onClick={() => changePage(offset + TASK_HISTORY_PAGE_SIZE)}>下一页</button>
+        </div>}
       </>}
-      <details className="operations-disclosure operations-help"><summary>状态说明</summary><p>历史会在重启后保留。结果待核对的任务不会自动重跑，请先核对归档或导出文件。</p></details>
     </div>
   </main>;
 }

@@ -180,12 +180,14 @@ describe("long task result recovery", () => {
     await connect();
     fireEvent.click(screen.getByRole("button", { name: "采集本机" }));
     fireEvent.click(await screen.findByRole("button", { name: "仅采集文本" }));
-    expect(await screen.findByRole("status", { name: "本机采集任务状态" })).toHaveTextContent("结果暂未确认");
+    await waitFor(() => expect(screen.getByRole("status", { name: "本机采集任务状态" })).toHaveTextContent("结果暂未确认"));
     expect(screen.getByRole("button", { name: "采集中…" })).toBeDisabled();
     expect(screen.queryByRole("dialog", { name: "正在采集本机数据" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "继续查询" }));
     expect(resume).toHaveBeenCalledWith(accessToken, taskId, "collection", expect.any(Function));
     expect(collect).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "正在查询…" })).toBeDisabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await act(async () => { finish(result); });
     expect(await screen.findByText("本机采集完成：新增 4 条，更新 0 条消息。")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "会话" }));
@@ -598,18 +600,41 @@ describe("archive workspace", () => {
     expect(await screen.findByText("会话导入完成：新增 2 条消息。"),).toBeInTheDocument();
   });
 
-  it("collects text-only messages from the conversation footer and merges them into the archive", async () => {
+  it("keeps local collection running once while the user navigates and reports completion on the current page", async () => {
     installApiMock();
+    const fallback = vi.mocked(fetch).getMockImplementation()!;
+    let finishCollection!: () => void;
+    const collection = new Promise<void>((resolve) => { finishCollection = resolve; });
+    const submissions: string[] = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/collections/local?") && init?.method === "POST") {
+        submissions.push(url);
+        await collection;
+      }
+      return fallback(input, init);
+    });
     render(<App />);
     await connect();
     fireEvent.click(screen.getByRole("button", { name: "采集本机" }));
     expect(await screen.findByRole("dialog", { name: "本机采集" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "仅采集文本" }));
-    expect(screen.getByRole("dialog", { name: "正在采集本机数据" })).toBeInTheDocument();
-    expect(screen.getByRole("progressbar", { name: "本机采集进度" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "采集中…" })).toBeDisabled();
+    expect(await screen.findByText("扫描媒体目录")).toBeVisible();
+    expect(screen.getByRole("progressbar", { name: "本机采集进度" })).toHaveAttribute("value", "52");
+    fireEvent.click(screen.getByRole("button", { name: "采集端" }));
+    expect(await screen.findByRole("button", { name: "采集中…" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "本机" }));
+    expect(await screen.findByRole("heading", { name: "快速导出本机记录" })).toBeVisible();
+    expect(screen.getByRole("status", { name: "本机采集任务状态" })).toHaveTextContent("52%");
+    await act(async () => { finishCollection(); });
     expect(await screen.findByText("本机采集完成：新增 3 条，更新 1 条消息。")).toBeInTheDocument();
-    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/collections/local?include_media=false"))).toBe(true);
-    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("data_redaction=false"))).toBe(true);
+    expect(screen.getByRole("heading", { name: "快速导出本机记录" })).toBeVisible();
+    expect(screen.queryByRole("progressbar", { name: "本机采集进度" })).not.toBeInTheDocument();
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0]).toContain("include_media=false");
+    expect(submissions[0]).toContain("data_redaction=false");
   });
 
   it("can include images and files in a local collection", async () => {

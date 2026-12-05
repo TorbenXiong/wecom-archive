@@ -778,6 +778,8 @@ export interface TaskHistoryPage {
   persistenceError: boolean;
 }
 
+export const TASK_HISTORY_PAGE_SIZE = 50;
+
 export interface ArchiveHealth {
   revision: number;
   messageCount: number;
@@ -810,7 +812,7 @@ export function startArchiveHealthCheck(token: string, signal?: AbortSignal): Pr
 }
 
 export function getTaskHistory(token: string, query: { kind?: string; status?: string; offset?: number }, signal?: AbortSignal): Promise<TaskHistoryPage> {
-  const params = new URLSearchParams({ limit: "50", offset: String(query.offset ?? 0) });
+  const params = new URLSearchParams({ limit: String(TASK_HISTORY_PAGE_SIZE), offset: String(query.offset ?? 0) });
   if (query.kind) params.set("kind", query.kind);
   if (query.status) params.set("status", query.status);
   return boundedRequest(`/api/v1/task-history?${params}`, token, signal);
