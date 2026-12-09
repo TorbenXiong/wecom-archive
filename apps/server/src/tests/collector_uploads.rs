@@ -33,11 +33,16 @@ fn devices(state: &AppState) {
 fn package(state: &AppState, text: &str) -> Package {
     let bytes = export_bytes(text, Uuid::new_v4(), "synthetic-upload");
     let export: ClientExportV1 = serde_json::from_slice(&bytes).unwrap();
+    package_export(state, &export)
+}
+
+fn package_export(state: &AppState, export: &ClientExportV1) -> Package {
+    let bytes = serde_json::to_vec(export).unwrap();
     let config = state.enterprise_config.lock().unwrap().clone();
     let public_key = decode_hex(&config.public_key_hex).unwrap();
     let encrypted = enterprise_crypto::encrypt(&public_key, &bytes).unwrap();
     let bytes = archive_transfer::create_enterprise_package(
-        &export,
+        export,
         &config.organization_id,
         &config.key_id,
         &encrypted.wrapped_dek,
@@ -52,6 +57,183 @@ fn package(state: &AppState, text: &str) -> Package {
         export_id: export.export_id,
         hash: metadata["plaintext_sha256"].as_str().unwrap().into(),
     }
+}
+
+#[tokio::test]
+async fn negotiated_media_reuse_saves_transfer_and_rechecks_at_import() {
+    use archive_domain::{MediaIntegrity, MediaRefV1};
+    use archive_transfer::media_reuse::{EncryptedManifest, Manifest, MediaItem, SCHEMA};
+    let directory = TestDirectory::new();
+    let state = state(&directory);
+    devices(&state);
+    let bytes = b"synthetic repeated media".repeat(1024);
+    let hash = encode_hex(&Sha256::digest(&bytes));
+    let blob = MediaBlobV1 {
+        content_hash: hash.clone(),
+        original_name: Some("synthetic.bin".into()),
+        mime_type: None,
+        size_bytes: bytes.len() as u64,
+        content_hex: encode_hex(&bytes),
+    };
+    let make_export = |text: &str| {
+        let mut export: ClientExportV1 =
+            serde_json::from_slice(&export_bytes(text, Uuid::new_v4(), "synthetic-media")).unwrap();
+        let batch = &mut export.batches[0];
+        batch.messages[0].media.push(MediaRefV1 {
+            content_hash: Some(hash.clone()),
+            original_name: blob.original_name.clone(),
+            mime_type: None,
+            size_bytes: Some(blob.size_bytes),
+            source_locator: format!("sha256:{hash}"),
+            integrity: MediaIntegrity::Verified,
+            missing_reason: None,
+        });
+        batch.content_sha256 = archive_transfer::json_sha256(&batch.messages).unwrap();
+        archive_transfer::create_export_with_media(
+            &export.client_version,
+            export.batches,
+            export.conversations,
+            export.participants,
+            vec![blob.clone()],
+        )
+        .unwrap()
+    };
+    let encrypted_manifest = |items: Vec<MediaItem>| {
+        let request_id = Uuid::new_v4();
+        let manifest = Manifest {
+            schema: SCHEMA.into(),
+            request_id,
+            items,
+        };
+        let key = decode_hex(&state.enterprise_config.lock().unwrap().public_key_hex).unwrap();
+        let encrypted =
+            enterprise_crypto::encrypt(&key, &serde_json::to_vec(&manifest).unwrap()).unwrap();
+        (
+            request_id,
+            EncryptedManifest {
+                schema: SCHEMA.into(),
+                wrapped_dek_hex: encode_hex(&encrypted.wrapped_dek),
+                nonce_hex: encode_hex(&encrypted.nonce),
+                ciphertext_hex: encode_hex(&encrypted.ciphertext),
+                authentication_tag_hex: encode_hex(&encrypted.tag),
+            },
+        )
+    };
+    let items = || {
+        vec![
+            MediaItem {
+                content_hash: hash.clone(),
+                size_bytes: blob.size_bytes,
+            },
+            MediaItem {
+                content_hash: "0".repeat(64),
+                size_bytes: 10,
+            },
+        ]
+    };
+    let (_, request) = encrypted_manifest(items());
+    let Json(result) = crate::collector_media::availability(
+        State(state.clone()),
+        device_headers(TOKEN_A),
+        Json(request),
+    )
+    .await
+    .unwrap();
+    assert!(result.present.is_empty());
+
+    let full = package_export(&state, &make_export("first media"));
+    let id = Uuid::new_v4();
+    start(&state, TOKEN_A, id, &full).await;
+    wait_for(&state, TOKEN_A, id, |v| v["status"] == "completed").await;
+    let (request_id, request) = encrypted_manifest(items());
+    let Json(result) = crate::collector_media::availability(
+        State(state.clone()),
+        device_headers(TOKEN_B),
+        Json(request),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.request_id, request_id);
+    assert_eq!(result.present, vec![0]);
+    let (_, request) = encrypted_manifest(items());
+    assert!(
+        crate::collector_media::availability(
+            State(state.clone()),
+            authorized_headers(),
+            Json(request)
+        )
+        .await
+        .is_err()
+    );
+    let (_, request) = encrypted_manifest(vec![MediaItem {
+        content_hash: "../synthetic".into(),
+        size_bytes: 1,
+    }]);
+    assert!(
+        crate::collector_media::availability(
+            State(state.clone()),
+            device_headers(TOKEN_A),
+            Json(request)
+        )
+        .await
+        .is_err()
+    );
+
+    let reduced = |text| {
+        let mut export = make_export(text);
+        export.media_transport = "embedded_hex_reuse_v1".into();
+        export.media_blobs[0].content_hex.clear();
+        export.content_sha256 = archive_transfer::json_sha256(&(
+            &export.conversations,
+            &export.participants,
+            &export.batches,
+            &export.media_blobs,
+        ))
+        .unwrap();
+        export
+    };
+    let reused = package_export(&state, &reduced("reused media"));
+    assert!(reused.bytes.len() * 10 < full.bytes.len());
+    let id = Uuid::new_v4();
+    start(&state, TOKEN_B, id, &reused).await;
+    wait_for(&state, TOKEN_B, id, |v| v["status"] == "completed").await;
+    let path = state.data_root.join("media").join(&hash);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read_dir(state.data_root.join("media"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    // A file may disappear or become corrupt after the preflight; the next
+    // import must not commit messages referencing the omitted file.
+    let before = *state.archive_update.borrow();
+    std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+    let (_, request) = encrypted_manifest(items());
+    let Json(result) = crate::collector_media::availability(
+        State(state.clone()),
+        device_headers(TOKEN_A),
+        Json(request),
+    )
+    .await
+    .unwrap();
+    assert!(result.present.is_empty());
+    let invalid = package_export(&state, &reduced("corrupt media"));
+    let id = Uuid::new_v4();
+    start(&state, TOKEN_A, id, &invalid).await;
+    wait_for(&state, TOKEN_A, id, |v| v["status"] == "failed").await;
+    assert_eq!(*state.archive_update.borrow(), before);
+    std::fs::remove_file(&path).unwrap();
+    let id = Uuid::new_v4();
+    start(&state, TOKEN_A, id, &invalid).await;
+    wait_for(&state, TOKEN_A, id, |v| v["status"] == "failed").await;
+    assert_eq!(*state.archive_update.borrow(), before);
+    let retry = package_export(&state, &make_export("corrupt media"));
+    let id = Uuid::new_v4();
+    start(&state, TOKEN_A, id, &retry).await;
+    wait_for(&state, TOKEN_A, id, |v| v["status"] == "completed").await;
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 fn device_headers(token: &str) -> HeaderMap {

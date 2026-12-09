@@ -1,5 +1,6 @@
 import type { ExportScope, MessageDirection, MessageType, ParticipantProfile } from "../domain/types";
 import { resumeArchiveTask, trackArchiveRequest, type ArchiveTaskKind, type ArchiveTaskProgress } from "./long-task";
+import { clearMediaCache, loadMediaBlob } from "./media-cache";
 
 export interface ServerArchiveSummary {
   conversation_count: number;
@@ -350,6 +351,7 @@ async function request<T>(path: string, token: string, init?: RequestInit): Prom
   });
   if (!response.ok) {
     const detail = await response.json().catch(() => ({})) as ServerError;
+    if (response.status === 401 || detail.code === "SUPER_ADMIN_REQUIRED") clearMediaCache(token);
     throw new ServerApiError(detail.message || `服务端请求失败（${response.status}）`, response.status, detail.code);
   }
   return response.json() as Promise<T>;
@@ -630,12 +632,7 @@ export async function importEnterprisePackage(file: File, token: string, onProgr
 }
 
 export async function getMediaBlob(token: string, contentHash: string, signal?: AbortSignal): Promise<Blob> {
-  const response = await fetch(`/api/v1/media/${encodeURIComponent(contentHash)}`, {
-    headers: { Authorization: `Bearer ${token}` },
-    signal,
-  });
-  if (!response.ok) throw new Error("媒体内容尚未上传或不可用。");
-  return response.blob();
+  return loadMediaBlob(token, contentHash, signal);
 }
 
 export async function getMediaObjectUrl(token: string, contentHash: string, signal?: AbortSignal): Promise<string> {

@@ -255,6 +255,12 @@ fn prepare_server(
             get(crate::collector_uploads::status).post(crate::collector_uploads::start),
         )
         .route(
+            "/api/v1/collector-media/availability",
+            post(crate::collector_media::availability).layer(DefaultBodyLimit::max(
+                archive_transfer::media_reuse::MAX_BODY,
+            )),
+        )
+        .route(
             "/api/v1/collectors/{collector_id}/software-update",
             post(crate::request_collector_update),
         )

@@ -40,6 +40,7 @@ import { useConversationPages } from "./lib/use-conversation-pages";
 import { ArchiveTaskStatus } from "./components/ArchiveTaskStatus";
 import { ArchiveTaskPendingError, type ArchiveTaskKind, type ArchiveTaskProgress } from "./lib/long-task";
 import { resumeArchiveTaskStatus, type ServerImportResult } from "./lib/server-api";
+import { clearMediaCache } from "./lib/media-cache";
 import "./styles.css";
 
 type Section = "conversations" | "local-export" | "server-config" | "settings" | "archive-health" | "tasks";
@@ -103,6 +104,7 @@ export default function App() {
   const [pendingCollection, setPendingCollection] = useState<string>();
   const activeToken = useRef(token);
   activeToken.current = token;
+  useEffect(() => () => clearMediaCache(), [token, superAdminEnabled]);
   useEffect(() => {
     setImportProgress(undefined); setCollectionTask(undefined);
     setPendingImport(undefined); setPendingCollection(undefined);

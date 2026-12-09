@@ -41,7 +41,7 @@ pub(crate) async fn get_media(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::CACHE_CONTROL, "private, no-store")
         .body(Body::from(bytes))
         .map_err(|_| ApiError::store())
 }

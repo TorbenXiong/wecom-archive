@@ -329,12 +329,33 @@ fn ingest_export_with_progress(
     let participants = export.participants;
     let batches = export.batches;
     let media_blobs = export.media_blobs;
+    let reuse = export.media_transport == "embedded_hex_reuse_v1";
     let (summary, revision) = {
         if let Some(task) = task {
             task.update("running", "校验并保存附件", None);
         }
         // Release each large hexadecimal attachment as soon as it is durable.
+        // References replacing bytes must still resolve to the exact intact
+        // content at commit time, not merely have existed during negotiation.
+        if reuse {
+            for blob in media_blobs
+                .iter()
+                .filter(|blob| blob.content_hex.is_empty())
+            {
+                if !is_valid_content_hash(&blob.content_hash) {
+                    return Err(ApiError::invalid_export());
+                }
+                verify_persisted_media(
+                    &state.data_root.join("media").join(&blob.content_hash),
+                    &blob.content_hash,
+                    blob.size_bytes,
+                )?;
+            }
+        }
         for blob in media_blobs {
+            if reuse && blob.content_hex.is_empty() {
+                continue;
+            }
             persist_media_blobs(&state.data_root, std::slice::from_ref(&blob))?;
         }
         if let Some(task) = task {
@@ -434,7 +455,7 @@ pub(crate) fn persist_media_blobs(
     Ok(())
 }
 
-fn verify_persisted_media(path: &Path, hash: &str, size: u64) -> Result<(), ApiError> {
+pub(crate) fn verify_persisted_media(path: &Path, hash: &str, size: u64) -> Result<(), ApiError> {
     if std::fs::metadata(path)
         .map_err(|_| ApiError::store())?
         .len()

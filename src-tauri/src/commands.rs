@@ -9,7 +9,8 @@ use crate::collector_config::{
 use crate::collector_control::sync_collector_config_with_status;
 use crate::collector_schedule::set_next_run_from_completion;
 use crate::collector_transfer::{
-    create_enterprise_package, has_upload_changes, post_enterprise_package, record_upload_success,
+    create_enterprise_package, create_online_enterprise_package, has_upload_changes,
+    post_enterprise_package, record_upload_success,
 };
 use crate::diagnostics;
 use crate::paths::{
@@ -282,7 +283,7 @@ pub(super) fn upload_latest_for_config(
     if !has_upload_changes(upload_state, &export) {
         return Ok(UploadResult { message_count: 0 });
     }
-    let package = create_enterprise_package(&export, config)?;
+    let package = create_online_enterprise_package(&export, config)?;
     let completed_at = post_enterprise_package(
         upload_state,
         &config.upload_url,

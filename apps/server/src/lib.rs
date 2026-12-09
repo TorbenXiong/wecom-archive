@@ -19,6 +19,7 @@ mod api;
 mod archive_health;
 mod auth;
 mod collector;
+mod collector_media;
 mod collector_uploads;
 mod config;
 mod error;

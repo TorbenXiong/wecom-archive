@@ -209,7 +209,7 @@ impl ClientExportV1 {
         }
         if !matches!(
             self.media_transport.as_str(),
-            "metadata_only" | "embedded_hex_v1"
+            "metadata_only" | "embedded_hex_v1" | "embedded_hex_reuse_v1"
         ) {
             return Err(DomainError::UnsupportedMediaTransport(
                 self.media_transport.clone(),
@@ -222,7 +222,10 @@ impl ClientExportV1 {
         }
         let mut media_blob_ids = std::collections::BTreeSet::new();
         for blob in &self.media_blobs {
-            if blob.content_hash.trim().is_empty() || blob.content_hex.trim().is_empty() {
+            let reuse =
+                self.media_transport == "embedded_hex_reuse_v1" && blob.content_hex.is_empty();
+            if blob.content_hash.trim().is_empty() || (!reuse && blob.content_hex.trim().is_empty())
+            {
                 return Err(DomainError::MissingField("media_blob"));
             }
             if !media_blob_ids.insert(blob.content_hash.as_str()) {

@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 mod enterprise;
 mod json;
+pub mod media_reuse;
 pub use enterprise::{DecodedEnterprisePackage, read_enterprise_package};
 pub use json::json_sha256;
 
@@ -237,6 +238,9 @@ fn validate_enterprise_payload(
         return Err(TransferError::InvalidEnterprisePackage);
     }
     export.validate()?;
+    if export.media_transport == "embedded_hex_reuse_v1" {
+        verify_checksum(&export)?;
+    }
     Ok(export)
 }
 
@@ -1172,7 +1176,7 @@ pub fn write_importable_json_formatted(
     verify_checksum(export)?;
     let mut export_for_output = export.clone();
     truncate_export_timestamps(&mut export_for_output);
-    export_for_output.content_sha256 = if export_for_output.media_transport == "embedded_hex_v1" {
+    export_for_output.content_sha256 = if export_for_output.media_transport != "metadata_only" {
         hash_content_with_media(
             &export_for_output.conversations,
             &export_for_output.participants,
@@ -1356,7 +1360,7 @@ pub fn sort_export_for_output(
             order.reverse()
         }
     });
-    export.content_sha256 = if export.media_transport == "embedded_hex_v1" {
+    export.content_sha256 = if export.media_transport != "metadata_only" {
         hash_content_with_media(
             &export.conversations,
             &export.participants,
@@ -1929,7 +1933,7 @@ fn truncate_datetime(value: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 fn verify_checksum(export: &ClientExportV1) -> Result<(), TransferError> {
-    let checksum = if export.media_transport == "embedded_hex_v1" {
+    let checksum = if export.media_transport != "metadata_only" {
         hash_content_with_media(
             &export.conversations,
             &export.participants,

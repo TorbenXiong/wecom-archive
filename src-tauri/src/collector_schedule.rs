@@ -8,7 +8,7 @@ use crate::collector_config::{
 };
 use crate::collector_control::sync_collector_config_with_status;
 use crate::collector_transfer::{
-    encrypt_enterprise_export, post_enterprise_package, redact_sensitive_export,
+    encrypt_online_export, post_enterprise_package, redact_sensitive_export,
 };
 use crate::paths::{collector_data_root, collector_work_root, discover_local_sources};
 use crate::source_keys::{choose_collectable_source, resolve_collection_key};
@@ -343,7 +343,7 @@ pub(super) fn scheduled_collect_and_upload(
         };
         let outcome =
             incremental.upload(upload_export, &plan, started_ms, force_upload, |delta| {
-                let package = encrypt_enterprise_export(delta, config)?;
+                let package = encrypt_online_export(delta, config)?;
                 post_enterprise_package(
                     state,
                     &config.upload_url,

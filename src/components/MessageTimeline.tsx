@@ -242,7 +242,7 @@ function MessageRow({ token, message, highlighted, onShowParticipant, onLocateQu
           : <div className={message.attachment?.kind === "audio" ? "message-bubble voice-message" : "message-bubble"}>
             {message.quote && <button className="quote-block" type="button" onClick={() => onLocateQuote(message.quote!.id)} title="定位到原消息"><span><strong>{message.quote.sender}</strong>{message.quote.time && <> · {message.quote.time}</>}</span><p>{message.quote.body}</p></button>}
             {message.body && message.attachment?.kind !== "audio" && <RichMessageText body={message.body} segments={message.richSegments} />}
-            {message.attachment && <Attachment token={token} attachment={message.attachment} transcript={message.attachment.kind === "audio" && message.body ? <RichMessageText body={message.body} segments={message.richSegments} /> : undefined} />}
+            {message.attachment && <Attachment key={JSON.stringify([token, message.attachment.kind, message.attachment.contentHash])} token={token} attachment={message.attachment} transcript={message.attachment.kind === "audio" && message.body ? <RichMessageText body={message.body} segments={message.richSegments} /> : undefined} />}
           </div>}
       </div>
     </article>

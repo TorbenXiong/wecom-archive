@@ -1,7 +1,9 @@
 import { afterEach, vi } from "vitest";
 import { createServerExport, getMediaObjectUrl, listConversations, listMessages, type ServerConversation } from "./server-api";
+import { clearMediaCache } from "./media-cache";
 
 afterEach(() => {
+  clearMediaCache();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -15,7 +17,7 @@ it("forwards media cancellation and avoids creating a URL after the body read wa
   const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:unexpected");
   const pending = getMediaObjectUrl("synthetic-token", "synthetic-hash", controller.signal);
   await vi.waitFor(() => expect(resolve).toBeDefined());
-  expect(mock).toHaveBeenCalledWith("/api/v1/media/synthetic-hash", { headers: { Authorization: "Bearer synthetic-token" }, signal: controller.signal });
+  expect(mock).toHaveBeenCalledWith("/api/v1/media/synthetic-hash", { headers: { Authorization: "Bearer synthetic-token" }, signal: expect.any(AbortSignal), cache: "no-store" });
   controller.abort();
   resolve(blob);
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
