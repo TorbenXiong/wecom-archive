@@ -34,6 +34,18 @@ pub(super) struct AppState {
     pub(super) collector_uploads: Arc<Mutex<crate::collector_uploads::UploadRegistry>>,
 }
 
+impl AppState {
+    pub(crate) fn advance_archive_revision(&self, revision: u64) {
+        self.archive_update.send_if_modified(|current| {
+            if revision <= *current {
+                return false;
+            }
+            *current = revision;
+            true
+        });
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExportTaskProgress {

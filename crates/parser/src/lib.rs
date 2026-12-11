@@ -189,6 +189,7 @@ fn extract_media(payload: &Value, message_type: &MessageType) -> Vec<MediaRefV1>
         source_locator: locator.to_owned(),
         integrity: MediaIntegrity::Missing,
         missing_reason: Some("not_resolved".into()),
+        manual_supplement: None,
     }]
 }
 

@@ -59,6 +59,75 @@ impl ApiError {
         }
     }
 
+    pub(super) fn media_supplement_unavailable() -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            body: ErrorResponse {
+                code: "MEDIA_SUPPLEMENT_TARGET_UNAVAILABLE",
+                message: "该消息不存在或不支持补传附件。".into(),
+                recoverable: true,
+            },
+        }
+    }
+
+    pub(super) fn media_supplement_conflict() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            body: ErrorResponse {
+                code: "MEDIA_SUPPLEMENT_CONFLICT",
+                message: "该附件已有内容，请刷新会话。".into(),
+                recoverable: true,
+            },
+        }
+    }
+
+    pub(super) fn invalid_supplement_image() -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            body: ErrorResponse {
+                code: "MEDIA_SUPPLEMENT_INVALID_IMAGE",
+                message: "请选择有效的 PNG、JPEG、GIF、WebP 或 BMP 图片。".into(),
+                recoverable: true,
+            },
+        }
+    }
+
+    pub(super) fn invalid_supplement_name() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            body: ErrorResponse {
+                code: "MEDIA_SUPPLEMENT_NAME_INVALID",
+                message: "文件名格式无效，请重新选择文件。".into(),
+                recoverable: true,
+            },
+        }
+    }
+
+    pub(super) fn supplement_receive_error(error: Self) -> Self {
+        let (code, message) = match error.status {
+            StatusCode::PAYLOAD_TOO_LARGE => {
+                ("MEDIA_SUPPLEMENT_TOO_LARGE", "附件超过 2 GiB 上限。")
+            }
+            StatusCode::REQUEST_TIMEOUT => (
+                "MEDIA_SUPPLEMENT_RECEIVE_TIMEOUT",
+                "附件上传超时，请重新选择文件。",
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY => (
+                "MEDIA_SUPPLEMENT_RECEIVE_FAILED",
+                "无法接收附件，请重新选择文件。",
+            ),
+            _ => return error,
+        };
+        Self {
+            status: error.status,
+            body: ErrorResponse {
+                code,
+                message: message.into(),
+                recoverable: true,
+            },
+        }
+    }
+
     pub(super) fn unauthorized() -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
@@ -205,17 +274,18 @@ impl ApiError {
     }
 
     pub(super) fn from_store(error: StoreError) -> Self {
-        if matches!(error, StoreError::BatchConflict) {
-            Self {
+        match error {
+            StoreError::BatchConflict => Self {
                 status: StatusCode::CONFLICT,
                 body: ErrorResponse {
                     code: "BATCH_CONFLICT",
                     message: "同一采集批次标识已存在，但内容校验值不同。".into(),
                     recoverable: false,
                 },
-            }
-        } else {
-            Self::store()
+            },
+            StoreError::MediaSupplementTargetUnavailable => Self::media_supplement_unavailable(),
+            StoreError::MediaSupplementConflict => Self::media_supplement_conflict(),
+            _ => Self::store(),
         }
     }
 

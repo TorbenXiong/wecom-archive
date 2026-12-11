@@ -468,6 +468,7 @@ fn search_candidates_preserve_filters_counts_and_attachment_matches() {
                     source_locator: "synthetic".into(),
                     integrity: MediaIntegrity::Missing,
                     missing_reason: Some("synthetic".into()),
+                    manual_supplement: None,
                 });
             }
             message
@@ -797,6 +798,7 @@ fn anchor_pages_match_offset_pages_in_both_orders_with_ties_and_filters() {
                     source_locator: format!("synthetic-{index}"),
                     integrity: MediaIntegrity::Missing,
                     missing_reason: Some("synthetic".into()),
+                    manual_supplement: None,
                 });
             }
             message.body_text = Some(
@@ -1153,6 +1155,7 @@ fn missing_media_metadata_is_retained_and_counted() {
         source_locator: "unavailable".into(),
         integrity: MediaIntegrity::Missing,
         missing_reason: Some("metadata_only".into()),
+        manual_supplement: None,
     });
     store.ingest_batch(&input).unwrap();
     assert_eq!(store.summary().unwrap().media_count, 1);
@@ -1261,6 +1264,128 @@ fn shared_media(hash: &str) -> MediaRefV1 {
         source_locator: "fixture".into(),
         integrity: MediaIntegrity::Verified,
         missing_reason: None,
+        manual_supplement: None,
+    }
+}
+
+#[test]
+fn manual_media_supplements_are_retained_until_source_media_is_collected() {
+    use archive_domain::ManualMediaSupplementV1;
+    use sha2::{Digest, Sha256};
+
+    for (message_type, mime, name, bytes) in [
+        (
+            MessageType::Image,
+            "image/png",
+            "source.png",
+            b"synthetic image".as_slice(),
+        ),
+        (
+            MessageType::File,
+            "application/octet-stream",
+            "source.txt",
+            b"".as_slice(),
+        ),
+    ] {
+        let directory = tempdir().unwrap();
+        let mut store = ArchiveStore::open(&directory.path().join("archive.db")).unwrap();
+        let hash = hex::encode(Sha256::digest(bytes));
+        let mut input = batch("synthetic attachment");
+        input.messages[0].message_type = message_type;
+        input.messages[0].raw_payload = json!({"media_sha256": hash});
+        input.messages[0].media = vec![MediaRefV1 {
+            content_hash: None,
+            original_name: Some(name.into()),
+            mime_type: Some(mime.into()),
+            size_bytes: None,
+            source_locator: "unavailable".into(),
+            integrity: MediaIntegrity::Missing,
+            missing_reason: Some("metadata_only".into()),
+            manual_supplement: None,
+        }];
+        store.ingest_batch(&input).unwrap();
+        assert_eq!(store.archive_health().unwrap().missing_media, 1);
+        let mut upload = MediaRefV1 {
+            content_hash: Some(hash.clone()),
+            original_name: None,
+            mime_type: Some(mime.into()),
+            size_bytes: Some(bytes.len() as u64),
+            source_locator: String::new(),
+            integrity: MediaIntegrity::Verified,
+            missing_reason: None,
+            manual_supplement: Some(ManualMediaSupplementV1 {
+                uploaded_at: Utc::now(),
+                file_name: format!("uploaded-{name}"),
+                source_verified: false,
+            }),
+        };
+        let updated = store
+            .supplement_media("stable-one", 0, upload.clone(), None)
+            .unwrap();
+        assert_eq!(updated.media[0].original_name.as_deref(), Some(name));
+        assert!(
+            updated.media[0]
+                .manual_supplement
+                .as_ref()
+                .unwrap()
+                .source_verified
+        );
+        let mut expected = input.messages[0].clone();
+        expected.media = updated.media.clone();
+        assert_eq!(updated, expected);
+        assert_eq!(store.archive_health().unwrap().missing_media, 0);
+        let revision = store.summary().unwrap().revision;
+        assert_eq!(
+            store
+                .supplement_media("stable-one", 0, upload.clone(), None)
+                .unwrap(),
+            updated
+        );
+        assert_eq!(store.summary().unwrap().revision, revision);
+        upload.content_hash = Some("f".repeat(64));
+        assert!(matches!(
+            store.supplement_media("stable-one", 0, upload, None),
+            Err(StoreError::MediaSupplementConflict)
+        ));
+
+        let mut next = input.clone();
+        next.batch_id = Uuid::new_v4();
+        next.messages[0].collection_batch_id = next.batch_id;
+        next.content_sha256 = "recollected".into();
+        store.ingest_batch(&next).unwrap();
+        assert_eq!(
+            store.get_message("stable-one").unwrap().unwrap().media,
+            updated.media
+        );
+
+        next.batch_id = Uuid::new_v4();
+        next.messages[0].collection_batch_id = next.batch_id;
+        next.content_sha256 = "source-collected".into();
+        next.messages[0].media[0].content_hash = Some(hash.clone());
+        next.messages[0].media[0].integrity = MediaIntegrity::Verified;
+        next.messages[0].media[0].missing_reason = None;
+        next.messages[0].media[0].size_bytes = Some(bytes.len() as u64);
+        store.ingest_batch(&next).unwrap();
+        let source = store.get_message("stable-one").unwrap().unwrap();
+        assert_eq!(source.media[0].content_hash.as_deref(), Some(hash.as_str()));
+        assert!(source.media[0].manual_supplement.is_none());
+        assert_eq!(
+            store.connection.query_row(
+                "SELECT count(*) FROM message_revisions WHERE json_type(payload_json, '$.media[0].manual_supplement') = 'object'",
+                [], |row| row.get::<_, i64>(0),
+            ).unwrap(), 1
+        );
+
+        next.batch_id = Uuid::new_v4();
+        next.content_sha256 = "reimport-old-supplement".into();
+        next.messages[0].collection_batch_id = next.batch_id;
+        next.messages[0].media = updated.media;
+        store.ingest_batch(&next).unwrap();
+        assert!(
+            store.get_message("stable-one").unwrap().unwrap().media[0]
+                .manual_supplement
+                .is_none()
+        );
     }
 }
 

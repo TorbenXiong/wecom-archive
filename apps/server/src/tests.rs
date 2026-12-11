@@ -2188,6 +2188,7 @@ async fn complete_server_json_roundtrips_filtered_batches_directory_and_precise_
                     source_locator: "synthetic".into(),
                     integrity: archive_domain::MediaIntegrity::Missing,
                     missing_reason: Some("synthetic missing".into()),
+                    manual_supplement: None,
                 });
             }
             m
@@ -2465,6 +2466,7 @@ fn archive_streaming_preserves_filtered_formats_orders_redaction_and_snapshot() 
                     source_locator: "synthetic".into(),
                     integrity: MediaIntegrity::Missing,
                     missing_reason: Some("synthetic missing media".into()),
+                    manual_supplement: None,
                 });
             }
             message

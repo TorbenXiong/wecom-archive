@@ -104,15 +104,25 @@ export async function connect(debugPort, serverPort) {
   if (address.protocol !== "ws:" || address.hostname !== "127.0.0.1" || Number(address.port) !== debugPort) throw fail("INVALID_CDP_ADDRESS");
   const ws = new WebSocket(address);
   const pending = new Map();
+  const events = new Map();
   let sequence = 0;
   const disconnect = () => {
     for (const entry of pending.values()) { clearTimeout(entry.timer); entry.reject(fail("CDP_CLOSED")); }
     pending.clear();
+    for (const entry of events.values()) { clearTimeout(entry.timer); entry.reject(fail("CDP_CLOSED")); }
+    events.clear();
   };
   ws.addEventListener("close", disconnect);
   ws.addEventListener("error", disconnect);
   ws.addEventListener("message", ({ data }) => {
-    const message = JSON.parse(data), entry = pending.get(message.id);
+    const message = JSON.parse(data);
+    const event = events.get(message.method);
+    if (event) {
+      events.delete(message.method);
+      clearTimeout(event.timer);
+      event.resolve(message.params);
+    }
+    const entry = pending.get(message.id);
     if (!entry) return;
     pending.delete(message.id); clearTimeout(entry.timer);
     if (message.error) entry.reject(fail("CDP_COMMAND_FAILED")); else entry.resolve(message.result);
@@ -135,7 +145,12 @@ export async function connect(debugPort, serverPort) {
     if (result.exceptionDetails) throw fail("PAGE_EVALUATION_FAILED");
     return result.result?.value;
   };
-  return { send, evaluate, wait: (expression, timeout) => until(() => evaluate(expression), timeout), close() { disconnect(); ws.close(); } };
+  const waitForEvent = (method) => new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN || events.has(method)) return reject(fail("CDP_EVENT_UNAVAILABLE"));
+    const timer = setTimeout(() => { events.delete(method); reject(fail("CDP_EVENT_TIMEOUT")); }, 10_000);
+    events.set(method, { resolve, reject, timer });
+  });
+  return { send, evaluate, waitForEvent, wait: (expression, timeout) => until(() => evaluate(expression), timeout), close() { disconnect(); ws.close(); } };
 }
 
 export class DesktopRun {

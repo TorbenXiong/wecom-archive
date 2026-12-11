@@ -1,9 +1,13 @@
-import { Image, X } from "lucide-react";
+import { Image, Upload, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { MessageItem } from "../domain/types";
 import { getMediaObjectUrl } from "../lib/server-api";
 
-export function ImageAttachment({ token, attachment }: { token: string; attachment: NonNullable<MessageItem["attachment"]> }) {
+export function ImageAttachment({ token, attachment, supplement }: {
+  token: string;
+  attachment: NonNullable<MessageItem["attachment"]>;
+  supplement?: { onChoose: () => void; uploading: boolean };
+}) {
   const [objectUrl, setObjectUrl] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
@@ -71,9 +75,9 @@ export function ImageAttachment({ token, attachment }: { token: string; attachme
   };
 
   return <>
-    <button ref={button} className="image-preview" type="button" aria-label={`查看图片 ${attachment.name}`} aria-busy={loading} onClick={() => void open()} disabled={!attachment.contentHash}>
+    <button ref={button} className={`image-preview${supplement ? " supplementable" : ""}`} type="button" aria-label={`${supplement ? "补传图片" : "查看图片"} ${attachment.name}`} aria-busy={loading || supplement?.uploading} onClick={() => supplement ? supplement.onChoose() : void open()} disabled={!attachment.contentHash && (!supplement || supplement.uploading)}>
       {objectUrl ? <img src={objectUrl} alt={attachment.name} decoding="async" /> : <div className="mini-layout"><span /><span /><span /><span /></div>}
-      <div><Image size={15} />{loading ? "正在读取…" : error || (!attachment.contentHash ? "未采集图片内容" : objectUrl ? attachment.meta : "点击加载图片")}</div>
+      <div>{supplement ? <Upload size={15} /> : <Image size={15} />}{supplement ? supplement.uploading ? "正在上传…" : "点击补传图片" : loading ? "正在读取…" : error || (!attachment.contentHash ? "未采集图片内容" : objectUrl || attachment.supplemented ? attachment.meta : "点击加载图片")}</div>
     </button>
     {previewOpen && objectUrl && <div className="media-preview-backdrop" role="presentation" onMouseDown={() => setPreviewOpen(false)}><section className="media-preview-dialog" role="dialog" aria-modal="true" aria-label={`图片预览 ${attachment.name}`} onMouseDown={(event) => event.stopPropagation()}><button type="button" aria-label="关闭图片预览" onClick={() => setPreviewOpen(false)}><X size={20} /></button><img src={objectUrl} alt={attachment.name} /><span>{attachment.name}</span></section></div>}
   </>;

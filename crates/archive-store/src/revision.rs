@@ -1,9 +1,123 @@
 use crate::sql::{enum_text, execute_cached};
-use crate::{IngestSummary, StoreError};
-use archive_domain::MessageV1;
+use crate::{ArchiveStore, IngestSummary, StoreError};
+use archive_domain::{LifecycleState, MediaIntegrity, MediaRefV1, MessageType, MessageV1};
 use chrono::Utc;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
+
+impl ArchiveStore {
+    pub fn supplement_media(
+        &mut self,
+        message_id: &str,
+        ordinal: usize,
+        mut media: MediaRefV1,
+        md5: Option<&str>,
+    ) -> Result<MessageV1, StoreError> {
+        let Some(hash) = media.content_hash.clone() else {
+            return Err(StoreError::Invalid("invalid supplement hash".into()));
+        };
+        let Some(supplement) = &mut media.manual_supplement else {
+            return Err(StoreError::Invalid("missing supplement provenance".into()));
+        };
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let payload: String = transaction
+            .query_row(
+                "SELECT payload_json FROM messages WHERE stable_message_id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::MediaSupplementTargetUnavailable)?;
+        let mut message: MessageV1 = serde_json::from_str(&payload)?;
+        if message.lifecycle != LifecycleState::Active
+            || !matches!(message.message_type, MessageType::Image | MessageType::File)
+        {
+            return Err(StoreError::MediaSupplementTargetUnavailable);
+        }
+        let current = message
+            .media
+            .get(ordinal)
+            .ok_or(StoreError::MediaSupplementTargetUnavailable)?;
+        if current.manual_supplement.is_some()
+            && current.integrity == MediaIntegrity::Verified
+            && current.content_hash.as_deref() == Some(hash.as_str())
+        {
+            return Ok(message);
+        }
+        if current.integrity != MediaIntegrity::Missing || current.content_hash.is_some() {
+            return Err(StoreError::MediaSupplementConflict);
+        }
+        media.original_name.clone_from(&current.original_name);
+        media.source_locator = format!("sha256:{hash}");
+        supplement.source_verified = source_digest_matches(&message, &hash, md5);
+        let detail = serde_json::json!({
+            "ordinal": ordinal,
+            "content_hash": hash,
+            "source_verified": supplement.source_verified,
+        });
+        message.media[ordinal] = media;
+        message
+            .validate()
+            .map_err(|_| StoreError::Invalid("invalid manual media supplement".into()))?;
+        let mut summary = IngestSummary {
+            inserted: 0,
+            unchanged: 0,
+            revised: 0,
+        };
+        merge_message(&transaction, &message, &mut summary)?;
+        if summary.revised != 1 {
+            return Err(StoreError::MediaSupplementConflict);
+        }
+        transaction.execute(
+            "INSERT INTO audit_events (event_id, occurred_at, event_type, actor_kind, subject_id, detail_json)
+             VALUES (lower(hex(randomblob(16))), ?1, 'media_supplemented', 'local_user', ?2, ?3)",
+            params![Utc::now().to_rfc3339(), message_id, serde_json::to_string(&detail)?],
+        )?;
+        transaction.commit()?;
+        Ok(message)
+    }
+}
+
+fn source_digest_matches(message: &MessageV1, sha256: &str, md5: Option<&str>) -> bool {
+    // The message-level identifiers do not identify a particular attachment
+    // in a message containing multiple media references.
+    if message.media.len() != 1 {
+        return false;
+    }
+    let md5 =
+        md5.filter(|digest| digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    let matches_sha = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case(sha256))
+    };
+    let matches_md5 = |value: &serde_json::Value| {
+        md5.is_some_and(|digest| {
+            value
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case(digest))
+        })
+    };
+    message
+        .raw_payload
+        .get("media_sha256")
+        .is_some_and(matches_sha)
+        || message
+            .raw_payload
+            .get("media_md5")
+            .is_some_and(matches_md5)
+        || message
+            .raw_payload
+            .get("media_lookup_hints")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|hints| {
+                hints
+                    .iter()
+                    .any(|hint| matches_sha(hint) || matches_md5(hint))
+            })
+}
 
 pub(super) fn merge_message(
     transaction: &Transaction<'_>,
@@ -20,7 +134,8 @@ pub(super) fn merge_message(
         .optional()?;
     let mut merged = std::borrow::Cow::Borrowed(message);
     if message.media.iter().any(|media| {
-        media.integrity == archive_domain::MediaIntegrity::Missing && media.content_hash.is_none()
+        (media.integrity == MediaIntegrity::Missing && media.content_hash.is_none())
+            || media.manual_supplement.is_some()
     }) && let Some((_, payload)) = &existing
         && let Ok(previous) = serde_json::from_str::<MessageV1>(payload)
     {
@@ -174,6 +289,11 @@ pub(super) fn merge_message(
         [message.stable_message_id.as_str()],
     )?;
     for (ordinal, media) in message.media.iter().enumerate() {
+        // A supplemental file's generic MIME must not replace a more specific
+        // content type already known for the same shared content hash.
+        let mime_type = media.mime_type.as_deref().filter(|mime| {
+            media.manual_supplement.is_none() || *mime != "application/octet-stream"
+        });
         let media_id = if let Some(hash) = &media.content_hash {
             format!("sha256:{hash}")
         } else {
@@ -202,7 +322,7 @@ pub(super) fn merge_message(
                 media_id,
                 media.content_hash,
                 media.original_name,
-                media.mime_type,
+                mime_type,
                 media.size_bytes.map(|value| value as i64),
                 media.content_hash.as_ref().map(|hash| format!("media/{hash}")),
                 media.source_locator,
@@ -254,6 +374,7 @@ fn retain_collected_media(incoming: &mut MessageV1, previous: &MessageV1) {
             "local_path",
             "path",
             "media_md5",
+            "media_sha256",
             "media_lookup_hints",
             "name",
             "filename",
@@ -266,8 +387,10 @@ fn retain_collected_media(incoming: &mut MessageV1, previous: &MessageV1) {
         return;
     }
     for (media, old) in incoming.media.iter_mut().zip(&previous.media) {
-        if media.integrity == archive_domain::MediaIntegrity::Missing
-            && media.content_hash.is_none()
+        let missing = media.integrity == MediaIntegrity::Missing && media.content_hash.is_none();
+        let manual_over_source =
+            media.manual_supplement.is_some() && old.manual_supplement.is_none();
+        if (missing || manual_over_source)
             && media.original_name == old.original_name
             && old.integrity == archive_domain::MediaIntegrity::Verified
             && old.content_hash.is_some()

@@ -296,7 +296,7 @@ impl JsonStream {
                 media: message
                     .media
                     .iter()
-                    .map(|item| item.original_name.as_deref().unwrap_or("未命名附件"))
+                    .map(|item| media_display_name(item).unwrap_or(Cow::Borrowed("未命名附件")))
                     .collect(),
                 message_type: &message.message_type,
                 sent_at: format_export_time(&message.sent_at),

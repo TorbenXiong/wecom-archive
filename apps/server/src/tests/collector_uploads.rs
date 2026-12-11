@@ -87,6 +87,7 @@ async fn negotiated_media_reuse_saves_transfer_and_rechecks_at_import() {
             source_locator: format!("sha256:{hash}"),
             integrity: MediaIntegrity::Verified,
             missing_reason: None,
+            manual_supplement: None,
         });
         batch.content_sha256 = archive_transfer::json_sha256(&batch.messages).unwrap();
         archive_transfer::create_export_with_media(

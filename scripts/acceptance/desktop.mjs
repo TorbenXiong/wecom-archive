@@ -6,6 +6,7 @@ import { settingsCases } from "./settings.mjs";
 import { timeoutCases } from "./import-timeouts.mjs";
 import { recoveryCases } from "./recovery.mjs";
 import { operationsCases } from "./archive-operations.mjs";
+import { mediaSupplementCases } from "./media-supplement.mjs";
 
 const root = await createRun();
 const executable = join(root, "app/WeComArchive.exe");
@@ -66,6 +67,8 @@ try {
   await timeoutCases({ root, desktop, main, fresh, check });
   stage = "recovery";
   await recoveryCases({ root, desktop, main, check });
+  stage = "media-supplement";
+  await mediaSupplementCases({ root, desktop, check });
 } catch {
   console.error(`FAIL desktop-${stage}`);
   process.exitCode = 1;

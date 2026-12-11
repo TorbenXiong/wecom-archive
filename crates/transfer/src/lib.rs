@@ -1494,12 +1494,18 @@ fn readable_view(export: &ClientExportV1) -> Result<ReadableExport, serde_json::
             .map(|item| {
                 Ok(ReadableMedia {
                     name: item
-                        .original_name
-                        .clone()
+                        .display_name()
+                        .map(str::to_owned)
                         .unwrap_or_else(|| "未命名媒体".into()),
                     mime_type: item.mime_type.clone(),
                     size_bytes: item.size_bytes,
-                    integrity: readable_media_integrity(&item.integrity).into(),
+                    integrity: match &item.manual_supplement {
+                        Some(supplement) if supplement.source_verified => {
+                            "人工补传 · 摘要匹配".into()
+                        }
+                        Some(_) => "人工补传".into(),
+                        None => readable_media_integrity(&item.integrity).into(),
+                    },
                 })
             })
             .collect::<Result<Vec<_>, serde_json::Error>>()?;
@@ -2298,6 +2304,7 @@ mod tests {
                 source_locator: "fixture".into(),
                 integrity: archive_domain::MediaIntegrity::Missing,
                 missing_reason: None,
+                manual_supplement: None,
             }],
             raw_type: "image".into(),
             raw_payload: serde_json::json!({}),

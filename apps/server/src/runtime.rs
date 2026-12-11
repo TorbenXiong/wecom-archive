@@ -11,8 +11,9 @@ use crate::{
     load_enterprise_config, load_or_generate_access_token, local_collection_progress,
     message_position, open_collector_directory, open_export_directory, open_media,
     regenerate_access_token, request_collector_collection, revoke_collector, rotate_enterprise_key,
-    run_local_collection_scheduler, search_messages, start_export_job, update_access_token,
-    update_collector, update_enterprise_config, update_local_collection_plan, update_super_admin,
+    run_local_collection_scheduler, search_messages, start_export_job, supplement_media,
+    update_access_token, update_collector, update_enterprise_config, update_local_collection_plan,
+    update_super_admin,
 };
 use archive_domain::ClientExportV1;
 use archive_store::ArchiveStore;
@@ -332,6 +333,10 @@ fn prepare_server(
         )
         .route("/api/v1/media/{content_hash}", get(get_media))
         .route("/api/v1/media/{content_hash}/open", post(open_media))
+        .route(
+            "/api/v1/messages/{stable_message_id}/media/{ordinal}/supplement",
+            post(supplement_media),
+        )
         .route("/api/v1/messages/count", get(count_messages))
         .route("/api/v1/messages", get(list_messages))
         .route("/api/v1/search/messages", get(search_messages))

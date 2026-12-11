@@ -64,6 +64,7 @@ fn batch(start: usize, count: usize, body_bytes: usize, generation: u128) -> Arc
                     source_locator: "synthetic".into(),
                     integrity: MediaIntegrity::Missing,
                     missing_reason: Some("synthetic fixture has no media bytes".into()),
+                    manual_supplement: None,
                 }]
             } else {
                 Vec::new()

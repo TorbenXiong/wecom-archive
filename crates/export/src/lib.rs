@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use archive_domain::{MediaIntegrity, MessageDirection, MessageV1};
+use archive_domain::{MediaIntegrity, MediaRefV1, MessageDirection, MessageV1};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -184,9 +185,20 @@ fn write_json(
 struct SimplifiedMessage<'a> {
     sender: &'a str,
     content: Option<&'a str>,
-    media: Vec<&'a str>,
+    media: Vec<Cow<'a, str>>,
     message_type: &'a archive_domain::MessageType,
     sent_at: String,
+}
+
+fn media_display_name(media: &MediaRefV1) -> Option<Cow<'_, str>> {
+    let name = media.display_name()?;
+    Some(match &media.manual_supplement {
+        Some(supplement) if supplement.source_verified => {
+            Cow::Owned(format!("{name}（人工补传 · 摘要匹配）"))
+        }
+        Some(_) => Cow::Owned(format!("{name}（人工补传）")),
+        None => Cow::Borrowed(name),
+    })
 }
 
 fn complete_message_value(message: &MessageV1) -> Result<serde_json::Value, ExportError> {
@@ -485,7 +497,7 @@ fn csv_message(
     let media_names = message
         .media
         .iter()
-        .filter_map(|media| media.original_name.as_deref())
+        .filter_map(media_display_name)
         .collect::<Vec<_>>()
         .join(" | ");
     if package.simplify {
@@ -589,8 +601,8 @@ fn html_message(
     let media = message
         .media
         .iter()
-        .filter_map(|item| item.original_name.as_deref())
-        .map(html_escape)
+        .filter_map(media_display_name)
+        .map(|name| html_escape(&name))
         .collect::<Vec<_>>()
         .join(" · ");
     write!(
@@ -670,12 +682,12 @@ fn markdown_message(
     let media = message
         .media
         .iter()
-        .filter_map(|item| item.original_name.as_deref())
+        .filter_map(media_display_name)
         .collect::<Vec<_>>();
     if !media.is_empty() {
         writeln!(output, "\n**附件**")?;
         for name in media {
-            writeln!(output, "- {}", markdown_escape(name))?;
+            writeln!(output, "- {}", markdown_escape(&name))?;
         }
     }
     writeln!(output)?;
@@ -831,6 +843,7 @@ mod tests {
                 source_locator: "internal-location".into(),
                 integrity: MediaIntegrity::Missing,
                 missing_reason: Some("internal-reason".into()),
+                manual_supplement: None,
             }],
             raw_type: "text".into(),
             raw_payload: serde_json::json!({"members": ["internal-member"]}),

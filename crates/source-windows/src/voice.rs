@@ -1,4 +1,4 @@
-//! Content lookup for local SILK caches. MD5 is a source identifier only;
+//! Content lookup for local media. MD5 is a source identifier only;
 //! archived bytes continue to use SHA-256 for integrity.
 
 use std::ffi::c_void;
@@ -50,13 +50,13 @@ impl Drop for Hash {
 
 fn check(status: i32) -> io::Result<()> {
     if status < 0 {
-        Err(io::Error::other("voice cache digest failed"))
+        Err(io::Error::other("media digest failed"))
     } else {
         Ok(())
     }
 }
 
-fn md5(reader: &mut impl Read) -> io::Result<String> {
+pub fn media_md5(reader: &mut impl Read) -> io::Result<String> {
     let mut provider = null_mut();
     // SAFETY: all pointers are valid for the call; MD5 is NUL-terminated UTF-16.
     check(unsafe {
@@ -95,7 +95,7 @@ pub fn silk_file_md5(path: &Path) -> io::Result<Option<(String, u64)>> {
     if !prefix.starts_with(b"#!SILK_V3") && !prefix.starts_with(b"\x02#!SILK_V3") {
         return Ok(None);
     }
-    let digest = md5(&mut prefix.as_slice().chain(&mut input))?;
+    let digest = media_md5(&mut prefix.as_slice().chain(&mut input))?;
     let after = input.metadata()?;
     if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
         return Err(io::Error::other("voice cache changed while reading"));
@@ -113,10 +113,10 @@ mod tests {
             (b"".as_slice(), "d41d8cd98f00b204e9800998ecf8427e"),
             (b"abc".as_slice(), "900150983cd24fb0d6963f7d28e17f72"),
         ] {
-            assert_eq!(md5(&mut data).unwrap(), expected);
+            assert_eq!(media_md5(&mut data).unwrap(), expected);
         }
         assert_eq!(
-            md5(&mut vec![b'a'; 1_000_000].as_slice()).unwrap(),
+            media_md5(&mut vec![b'a'; 1_000_000].as_slice()).unwrap(),
             "7707d6ae4e027c70eea2a935c2296f21"
         );
     }
@@ -133,7 +133,7 @@ mod tests {
             let mut input = bytes;
             assert_eq!(
                 silk_file_md5(&path).unwrap(),
-                Some((md5(&mut input).unwrap(), bytes.len() as u64))
+                Some((media_md5(&mut input).unwrap(), bytes.len() as u64))
             );
         }
         for bytes in [b"not a voice file".as_slice(), b"#!SILK", b""] {

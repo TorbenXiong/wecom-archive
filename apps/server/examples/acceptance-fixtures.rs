@@ -182,6 +182,73 @@ fn generate(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
             write_new(&root.join("fixture-1.wca"), &package)?;
         }
     }
+    let batch_id = Uuid::from_u128(0xacce_0010);
+    let messages = (0..2).map(|index| {
+        let id = format!("acceptance-supplement-{index}");
+        let blob = &blobs[index];
+        let kind = if index == 0 { "image" } else { "file" };
+        let name = if index == 0 { "source-image.png" } else { "source-file.txt" };
+        let payload = if index == 0 {
+            json!({"media_sha256": blob.content_hash, "name": name})
+        } else {
+            json!({"name": name})
+        };
+        json!({
+            "schema_version":"message.v1", "source_kind":"synthetic",
+            "source_instance_id":"synthetic-acceptance", "source_message_id":id,
+            "stable_message_id":id, "conversation_id":"R:acceptance-000",
+            "sender_id":"acceptance-a", "sent_at":january_two + TimeDelta::seconds(index as i64),
+            "direction":"incoming", "message_type":kind, "body_text":null,
+            "quoted_message_id":null, "lifecycle":"active",
+            "media":[{"content_hash":null,"original_name":name,"mime_type":blob.mime_type,
+                "size_bytes":blob.size_bytes,"source_locator":"unavailable","integrity":"missing",
+                "missing_reason":"not_found_in_authorized_media_roots"}],
+            "raw_type":"synthetic","raw_payload":payload,"parser_version":"synthetic-fixture.v1",
+            "collection_batch_id":batch_id
+        })
+    }).collect::<Vec<_>>();
+    let missing: ArchiveBatchV1 = serde_json::from_value(json!({
+        "schema_version":"archive-batch.v1", "batch_id":batch_id, "source_adapter":"synthetic",
+        "source_instance_id":"synthetic-acceptance", "collected_at":january_two,
+        "employee_notice":{"notice_version":"synthetic","displayed_at":january_two,
+            "acknowledged_at":january_two,"evidence_hash":"synthetic"},
+        "external_contact_consent":"not_applicable",
+        "collection_scope":{"source_ids":["synthetic-acceptance"],"conversation_ids":[],
+            "starts_at":null,"ends_at":null,"message_types":[]},
+        "cursor_before":null,"cursor_after":null,"messages":messages,"content_sha256":"synthetic",
+        "retention":{"policy_id":null,"expires_at":null,"legal_hold":false}
+    }))?;
+    for (name, version, collected) in [
+        ("fixture-supplement.json", 0, false),
+        ("fixture-supplement-missing-again.json", 1, false),
+        ("fixture-supplement-collected.json", 2, true),
+    ] {
+        let mut batch = missing.clone();
+        batch.batch_id = Uuid::from_u128(0xacce_0010 + version);
+        for (index, message) in batch.messages.iter_mut().enumerate() {
+            message.collection_batch_id = batch.batch_id;
+            if collected {
+                let blob = &blobs[index];
+                let media = &mut message.media[0];
+                media.content_hash = Some(blob.content_hash.clone());
+                media.source_locator = format!("sha256:{}", blob.content_hash);
+                media.integrity = archive_domain::MediaIntegrity::Verified;
+                media.missing_reason = None;
+            }
+        }
+        let export = create_export_with_media(
+            "synthetic-acceptance",
+            vec![batch],
+            conversations[..1].to_vec(),
+            participants.clone(),
+            if collected {
+                blobs[..2].to_vec()
+            } else {
+                Vec::new()
+            },
+        )?;
+        write_importable_json_formatted(&export, &root.join(name), false)?;
+    }
     Ok(())
 }
 

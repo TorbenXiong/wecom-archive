@@ -394,6 +394,7 @@ async fn health_distinguishes_source_missing_media_from_lost_corrupt_and_unreada
             source_locator: "synthetic private locator".into(),
             integrity: MediaIntegrity::Verified,
             missing_reason: None,
+            manual_supplement: None,
         });
         match index {
             0 => std::fs::write(media_root.join(hash), bytes).unwrap(),
@@ -410,6 +411,7 @@ async fn health_distinguishes_source_missing_media_from_lost_corrupt_and_unreada
         source_locator: "synthetic missing source".into(),
         integrity: MediaIntegrity::Missing,
         missing_reason: Some("not_found_in_authorized_media_roots".into()),
+        manual_supplement: None,
     });
     ArchiveStore::open(&app.archive_path)
         .unwrap()

@@ -524,8 +524,8 @@ describe("archive workspace", () => {
     });
     render(<App />);
     await connect();
-    expect(await screen.findByRole("button", { name: "打开附件 missing.pdf" })).toBeDisabled();
-    expect(screen.getByRole("status")).toHaveTextContent("未采集附件内容");
+    expect(await screen.findByRole("button", { name: "补传文件 missing.pdf" })).toBeEnabled();
+    expect(screen.getByText("点击补传文件")).toBeInTheDocument();
     expect(screen.queryByText(/null B/)).not.toBeInTheDocument();
   });
 

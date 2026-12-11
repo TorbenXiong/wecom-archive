@@ -32,6 +32,8 @@ import {
   type ServerExportResult,
   type GlobalSearchResult,
   type LocalCollectionProgress,
+  type MediaSupplementResult,
+  type ServerMediaRef,
   type ServerMessage,
   type CollectedUser,
   ServerApiError,
@@ -214,6 +216,14 @@ export default function App() {
       setRefreshVersion((current) => current + 1);
       setToast({ message: successMessage || `${label}完成：新增 ${result.inserted.toLocaleString("zh-CN")} 条，更新 ${result.revised.toLocaleString("zh-CN")} 条消息。`, tone: "success" });
     }
+  };
+
+  const onMediaSupplemented = (messageId: string, ordinal: number, result: MediaSupplementResult) => {
+    if (activeToken.current !== token) return;
+    setMessages((current) => current.map((message) => message.id === messageId && message.attachment?.supplementOrdinal === ordinal
+      ? { ...message, attachment: mapAttachment(message.type, result.media) }
+      : message));
+    if (result.revision > archiveRevision.current) setRefreshVersion((current) => current + 1);
   };
 
   const importPackage = async (file: File) => {
@@ -480,7 +490,7 @@ export default function App() {
       <Navigation active={section} onSelect={setSection} />
       {section === "archive-health" ? <ArchiveHealthPage token={token} onOpenTasks={() => setSection("tasks")} /> : section === "tasks" ? <TaskCenterPage token={token} superAdminEnabled={superAdminEnabled} /> : section === "server-config" ? <ServerConfigPage token={token} onTokenChanged={setToken} localCollectionAvailable={summary.local_collection_available} collectingLocal={collectingLocal || Boolean(pendingCollection)} onOpenLocalCollection={openLocalCollectionSetup} /> : section === "settings" ? <SettingsPage token={token} superAdminEnabled={superAdminEnabled} onSuperAdminChange={setSuperAdminEnabled} /> : section === "local-export" ? <LocalExportPage token={token} onCompleted={(result) => showExportCompleted(result, "本机导出完成")} onFailed={(error) => setToast({ message: error instanceof Error ? error.message : "本机导出失败。", tone: "error" })} /> : <>
         <ConversationList token={token} conversations={conversations} paging={conversationPaging} selectedId={selectedId} messageSortAscending={messageSortAscending} superAdminEnabled={superAdminEnabled} collectedUsers={collectedUsers} onSelect={(id) => { selectedConversationOverride.current = conversations.find((item) => item.id === id); setTargetMessageId(undefined); setSelectedId(id); }} onOpenSearchResult={openSearchResult} onExport={() => setShowExport(true)} localCollectionAvailable={summary.local_collection_available} collectingLocal={collectingLocal || Boolean(pendingCollection)} onOpenLocalCollection={openLocalCollectionSetup} importing={importing || Boolean(pendingImport)} onImport={(file) => void importPackage(file)} />
-        {superAdminEnabled ? <MessageTimeline token={token} conversation={selectedConversation} messages={messages} participants={participants} sortAscending={messageSortAscending} onSortChange={(ascending) => { setMessageSortAscending(ascending); setMessagePage(0); }} status={messageStatus} targetMessageId={targetMessageId} onTargetLocated={() => setTargetMessageId(undefined)} onLocateQuote={openQuotedMessage} pageIndex={messagePage} pageSize={messagePageSize} totalMessages={messageTotal} totalPages={Math.max(1, Math.ceil(messageTotal / messagePageSize))} onPageSizeChange={(size) => setMessagePageSize(size)} onPageChange={(page) => setMessagePage(page)} onPreviousPage={() => setMessagePage((current) => Math.max(0, current - 1))} onNextPage={() => setMessagePage((current) => current + 1)} /> : <main className="content-gate"><ShieldCheck size={28} /><h2>会话内容已隐藏</h2></main>}
+        {superAdminEnabled ? <MessageTimeline token={token} conversation={selectedConversation} messages={messages} participants={participants} sortAscending={messageSortAscending} onSortChange={(ascending) => { setMessageSortAscending(ascending); setMessagePage(0); }} status={messageStatus} targetMessageId={targetMessageId} onTargetLocated={() => setTargetMessageId(undefined)} onLocateQuote={openQuotedMessage} onMediaSupplemented={onMediaSupplemented} pageIndex={messagePage} pageSize={messagePageSize} totalMessages={messageTotal} totalPages={Math.max(1, Math.ceil(messageTotal / messagePageSize))} onPageSizeChange={(size) => setMessagePageSize(size)} onPageChange={(page) => setMessagePage(page)} onPreviousPage={() => setMessagePage((current) => Math.max(0, current - 1))} onNextPage={() => setMessagePage((current) => current + 1)} /> : <main className="content-gate"><ShieldCheck size={28} /><h2>会话内容已隐藏</h2></main>}
         {superAdminEnabled && selectedConversation.isGroup && <DetailPanel conversation={selectedConversation} participants={participants} messages={messages} collapsed={detailCollapsed} onToggleCollapsed={() => setDetailCollapsed((current) => !current)} />}
       </>}
     </div>
@@ -558,6 +568,7 @@ function mapMessage(row: ServerMessage): MessageItem {
   const senderId = row.sender_id || "system";
   const senderName = row.sender_name?.trim() || (row.sender_id ? `成员 ${shortIdentifier(row.sender_id)}` : "系统");
   const media = row.media[0];
+  const canSupplement = row.lifecycle === "active" && (row.message_type === "image" || row.message_type === "file") && media?.integrity === "missing" && !media.content_hash;
   return {
     id: row.stable_message_id,
     conversationId: row.conversation_id,
@@ -579,13 +590,22 @@ function mapMessage(row: ServerMessage): MessageItem {
       time: row.quoted_message ? formatMessageDateTime(row.quoted_message.sent_at) : "",
       body: row.quoted_message?.body_text || `[${messageTypeLabel(row.quoted_message?.message_type)}]`,
     } : undefined,
-    attachment: media ? {
-      name: media.original_name || `${row.message_type} 媒体`,
-      meta: [formatBytes(media.size_bytes), media.integrity === "verified" ? "完整" : "不可用"].filter(Boolean).join(" · "),
-      kind: mediaKind(row.message_type, media.mime_type),
-      contentHash: media.content_hash,
-    } : undefined,
+    attachment: media ? mapAttachment(row.message_type, media, canSupplement ? 0 : undefined) : undefined,
     lifecycle: row.lifecycle === "recalled" ? "recalled" : "active",
+  };
+}
+
+function mapAttachment(messageType: MessageItem["type"], media: ServerMediaRef, supplementOrdinal?: number): NonNullable<MessageItem["attachment"]> {
+  const supplement = media.manual_supplement;
+  const status = supplement ? supplement.source_verified ? "人工补传 · 摘要匹配" : "人工补传" : media.integrity === "verified" ? "完整" : "不可用";
+  return {
+    name: supplement?.file_name || media.original_name || `${messageType} 媒体`,
+    originalName: media.original_name || undefined,
+    meta: [formatBytes(media.size_bytes), status].filter(Boolean).join(" · "),
+    kind: messageType === "file" && (supplement || supplementOrdinal !== undefined) ? "document" : mediaKind(messageType, media.mime_type),
+    contentHash: media.content_hash || undefined,
+    supplementOrdinal,
+    supplemented: Boolean(supplement),
   };
 }
 

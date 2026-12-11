@@ -41,6 +41,11 @@ export interface ServerMediaRef {
   source_locator: string;
   integrity: "verified" | "missing" | "size_mismatch" | "hash_mismatch" | "unreadable";
   missing_reason?: string;
+  manual_supplement?: {
+    uploaded_at: string;
+    file_name: string;
+    source_verified: boolean;
+  };
 }
 
 export interface ServerMessage {
@@ -644,6 +649,21 @@ export async function getMediaObjectUrl(token: string, contentHash: string, sign
 export function openMediaFile(token: string, contentHash: string, name: string): Promise<{ opened: boolean }> {
   const parameters = new URLSearchParams({ name });
   return request<{ opened: boolean }>(`/api/v1/media/${encodeURIComponent(contentHash)}/open?${parameters}`, token, { method: "POST" });
+}
+
+export interface MediaSupplementResult {
+  media: ServerMediaRef;
+  revision: number;
+}
+
+export function supplementMedia(token: string, messageId: string, ordinal: number, file: File, signal?: AbortSignal): Promise<MediaSupplementResult> {
+  const parameters = new URLSearchParams({ name: file.name });
+  return request<MediaSupplementResult>(`/api/v1/messages/${encodeURIComponent(messageId)}/media/${ordinal}/supplement?${parameters}`, token, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: file,
+    signal,
+  });
 }
 
 export class ExportStatusUnknownError extends ServerApiError {

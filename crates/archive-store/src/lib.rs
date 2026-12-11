@@ -14,6 +14,10 @@ pub enum StoreError {
     Invalid(String),
     #[error("collection batch identifier already exists with different content")]
     BatchConflict,
+    #[error("media supplement target is unavailable")]
+    MediaSupplementTargetUnavailable,
+    #[error("media supplement target already has content")]
+    MediaSupplementConflict,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -43,8 +47,7 @@ pub struct ArchiveSummary {
     pub conversation_count: u64,
     pub message_count: u64,
     pub media_count: u64,
-    /// Monotonically increases whenever a collection batch is ingested, even
-    /// when that batch only revises existing messages.
+    /// Monotonically increases whenever archive content or collection state changes.
     pub revision: u64,
 }
 

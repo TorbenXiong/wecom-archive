@@ -31,7 +31,8 @@ impl ArchiveStore {
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64)),
         )?;
         let (verified_media, missing_media, invalid_media) = self.connection.query_row(
-            "SELECT coalesce(sum(integrity = 'verified'), 0), coalesce(sum(integrity = 'missing'), 0), coalesce(sum(integrity NOT IN ('verified', 'missing')), 0) FROM media",
+            "SELECT coalesce(sum(integrity = 'verified'), 0), coalesce(sum(integrity = 'missing'), 0), coalesce(sum(integrity NOT IN ('verified', 'missing')), 0) FROM media
+             WHERE integrity <> 'missing' OR media_id IN (SELECT media_id FROM message_media)",
             [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)),
         )?;
         let (batch_count, source_count, last_collected_at, restricted_batches) = self.connection.query_row(
@@ -39,7 +40,8 @@ impl ArchiveStore {
             [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get(2)?, r.get::<_, i64>(3)? as u64)),
         )?;
         let (missing_locator, missing_in_source) = self.connection.query_row(
-            "SELECT coalesce(sum(missing_reason IN ('media_locator_not_present_in_message_payload', 'not_resolved')), 0), coalesce(sum(missing_reason = 'not_found_in_authorized_media_roots'), 0) FROM media WHERE integrity = 'missing'",
+            "SELECT coalesce(sum(missing_reason IN ('media_locator_not_present_in_message_payload', 'not_resolved')), 0), coalesce(sum(missing_reason = 'not_found_in_authorized_media_roots'), 0) FROM media
+             WHERE integrity = 'missing' AND media_id IN (SELECT media_id FROM message_media)",
             [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
         )?;
         Ok(ArchiveHealth {

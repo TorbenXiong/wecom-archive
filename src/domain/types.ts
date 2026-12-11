@@ -47,9 +47,12 @@ export interface MessageItem {
   };
   attachment?: {
     name: string;
+    originalName?: string;
     meta: string;
     kind: "document" | "image" | "audio" | "video";
     contentHash?: string;
+    supplementOrdinal?: number;
+    supplemented?: boolean;
   };
   lifecycle: "active" | "recalled";
 }

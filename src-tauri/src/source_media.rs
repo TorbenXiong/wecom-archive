@@ -455,6 +455,7 @@ pub(super) fn ensure_media_reference(message: &mut archive_domain::MessageV1) {
         source_locator: message.source_message_id.clone(),
         integrity: MediaIntegrity::Missing,
         missing_reason: Some("media_locator_not_present_in_message_payload".into()),
+        manual_supplement: None,
     });
 }
 

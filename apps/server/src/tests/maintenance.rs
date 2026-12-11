@@ -65,6 +65,7 @@ impl Fixture {
                 source_locator: "synthetic".into(),
                 integrity: archive_domain::MediaIntegrity::Verified,
                 missing_reason: None,
+                manual_supplement: None,
             });
         let mut store = ArchiveStore::open(&source.join("archive.db")).unwrap();
         store

@@ -1,9 +1,9 @@
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Download, ExternalLink, FileText, Megaphone, MoreVertical, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Download, ExternalLink, FileText, Megaphone, MoreVertical, SlidersHorizontal, Upload } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { ConversationSummary, MessageItem, ParticipantItem } from "../domain/types";
 import { conversationKindLabel } from "../domain/conversations";
-import { getMediaObjectUrl, openMediaFile } from "../lib/server-api";
+import { getMediaObjectUrl, openMediaFile, ServerApiError, supplementMedia, type MediaSupplementResult } from "../lib/server-api";
 import { ParticipantCard } from "./ParticipantCard";
 import { ImageAttachment } from "./ImageAttachment";
 import { VoiceAttachment } from "./VoiceAttachment";
@@ -25,6 +25,7 @@ interface MessageTimelineProps {
   targetMessageId?: string;
   onTargetLocated?: () => void;
   onLocateQuote?: (messageId: string, signal: AbortSignal) => Promise<void>;
+  onMediaSupplemented?: (messageId: string, ordinal: number, result: MediaSupplementResult) => void;
   sortAscending?: boolean;
   onSortChange?: (ascending: boolean) => void;
 }
@@ -44,6 +45,7 @@ export function MessageTimeline({
   onPreviousPage,
   onNextPage,
   onLocateQuote,
+  onMediaSupplemented,
   targetMessageId,
   onTargetLocated,
   sortAscending = false,
@@ -174,7 +176,7 @@ export function MessageTimeline({
       <div className="date-divider">{boundaryDate && <span>{sortAscending ? `较早消息在前 · ${boundaryDate}` : `最近消息 · ${boundaryDate}`}</span>}</div>
       <div className="message-scroll-frame">
         <div className="message-scroll" ref={scrollRef}>
-          {ordered.length === 0 ? <div className="empty-state"><span>{status || "当前条件下没有消息"}</span></div> : ordered.map((message) => <MessageRow key={message.id} token={token} message={message} highlighted={highlightedMessageId === message.id} onShowParticipant={() => showParticipant(message)} onLocateQuote={locateMessage} />)}
+          {ordered.length === 0 ? <div className="empty-state"><span>{status || "当前条件下没有消息"}</span></div> : ordered.map((message) => <MessageRow key={message.id} token={token} message={message} highlighted={highlightedMessageId === message.id} onShowParticipant={() => showParticipant(message)} onLocateQuote={locateMessage} onMediaSupplemented={message.conversationId === conversation.id ? onMediaSupplemented : undefined} />)}
         </div>
         {showTopJump && <button className="latest-position-button at-top" type="button" onClick={() => scrollToEdge("top")} aria-label="到最上面" title="到最上面"><ChevronUp size={17} />到最上面</button>}
         {showBottomJump && <button className="latest-position-button" type="button" onClick={() => scrollToEdge("bottom")} aria-label="到最下面" title="到最下面"><ChevronDown size={17} />到最下面</button>}
@@ -208,7 +210,14 @@ function isOpaqueSystemIdentifier(value?: string): boolean {
   return /^\d{8,}$/.test(compact) || /^[0-9a-f-]{24,}$/i.test(compact);
 }
 
-function MessageRow({ token, message, highlighted, onShowParticipant, onLocateQuote }: { token: string; message: MessageItem; highlighted: boolean; onShowParticipant: () => void; onLocateQuote: (messageId: string) => void }) {
+function MessageRow({ token, message, highlighted, onShowParticipant, onLocateQuote, onMediaSupplemented }: {
+  token: string;
+  message: MessageItem;
+  highlighted: boolean;
+  onShowParticipant: () => void;
+  onLocateQuote: (messageId: string) => void;
+  onMediaSupplemented?: MessageTimelineProps["onMediaSupplemented"];
+}) {
   if (message.lifecycle === "recalled") {
     return <article className={highlighted ? "message-row highlighted" : "message-row"} data-message-id={message.id}>
       <div className="message-content">
@@ -231,18 +240,19 @@ function MessageRow({ token, message, highlighted, onShowParticipant, onLocateQu
     message.attachment
       && !message.quote
       && (message.type === "image" || message.type === "file")
-      && (!body || body === message.attachment.name.trim()),
+      && (!body || body === (message.attachment.originalName || message.attachment.name).trim()),
   );
+  const attachment = message.attachment && <Attachment key={JSON.stringify([token, message.attachment.kind, message.attachment.contentHash, message.attachment.supplementOrdinal, Boolean(onMediaSupplemented)])} token={token} messageId={message.id} attachment={message.attachment} transcript={message.attachment.kind === "audio" && message.body ? <RichMessageText body={message.body} segments={message.richSegments} /> : undefined} onMediaSupplemented={onMediaSupplemented} />;
   return (
     <article className={highlighted ? "message-row highlighted" : "message-row"} data-message-id={message.id}>
       <div className="message-content">
         <div className="message-meta"><button className="sender-name" type="button" onClick={onShowParticipant}>{message.senderName}</button><time className="message-time">{formatFullTimestamp(message.sentAt)}</time></div>
         {attachmentOnly
-          ? <div className="message-attachment-only"><Attachment token={token} attachment={message.attachment!} /></div>
+          ? <div className="message-attachment-only">{attachment}</div>
           : <div className={message.attachment?.kind === "audio" ? "message-bubble voice-message" : "message-bubble"}>
             {message.quote && <button className="quote-block" type="button" onClick={() => onLocateQuote(message.quote!.id)} title="定位到原消息"><span><strong>{message.quote.sender}</strong>{message.quote.time && <> · {message.quote.time}</>}</span><p>{message.quote.body}</p></button>}
             {message.body && message.attachment?.kind !== "audio" && <RichMessageText body={message.body} segments={message.richSegments} />}
-            {message.attachment && <Attachment key={JSON.stringify([token, message.attachment.kind, message.attachment.contentHash])} token={token} attachment={message.attachment} transcript={message.attachment.kind === "audio" && message.body ? <RichMessageText body={message.body} segments={message.richSegments} /> : undefined} />}
+            {attachment}
           </div>}
       </div>
     </article>
@@ -344,13 +354,27 @@ function formatFullTimestamp(value: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-function Attachment({ token, attachment, transcript }: { token: string; attachment: NonNullable<MessageItem["attachment"]>; transcript?: ReactNode }) {
+function Attachment({ token, messageId, attachment, transcript, onMediaSupplemented }: {
+  token: string;
+  messageId: string;
+  attachment: NonNullable<MessageItem["attachment"]>;
+  transcript?: ReactNode;
+  onMediaSupplemented?: MessageTimelineProps["onMediaSupplemented"];
+}) {
   const [objectUrl, setObjectUrl] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const [confirmRun, setConfirmRun] = useState(false);
   const active = useRef(true);
-  useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const uploadRequest = useRef<AbortController | undefined>(undefined);
+  const canSupplement = attachment.supplementOrdinal !== undefined && !attachment.contentHash && Boolean(onMediaSupplemented);
+  const isImage = attachment.kind === "image";
+  const uploadLabel = `${isImage ? "补传图片" : "补传文件"} ${attachment.name}`;
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; uploadRequest.current?.abort(); };
+  }, []);
   useEffect(() => () => {
     if (objectUrl) URL.revokeObjectURL(objectUrl);
   }, [objectUrl]);
@@ -378,23 +402,57 @@ function Attachment({ token, attachment, transcript }: { token: string; attachme
       setLoading(false);
     }
   };
+  const upload = async (file: File) => {
+    const ordinal = attachment.supplementOrdinal;
+    if (ordinal === undefined || !canSupplement || !onMediaSupplemented || uploadRequest.current) return;
+    setError(undefined);
+    if (file.size > 2 * 1024 * 1024 * 1024) {
+      setError("文件大小不能超过 2 GB。");
+      return;
+    }
+    if (isImage && file.size === 0) {
+      setError("图片内容为空，请重新选择。");
+      return;
+    }
+    const controller = new AbortController();
+    uploadRequest.current = controller;
+    setLoading(true);
+    try {
+      const result = await supplementMedia(token, messageId, ordinal, file, controller.signal);
+      if (!controller.signal.aborted) onMediaSupplemented(messageId, ordinal, result);
+    } catch (cause) {
+      if (!controller.signal.aborted) setError(cause instanceof ServerApiError ? cause.message : "补传失败，请重试。");
+    } finally {
+      uploadRequest.current = undefined;
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  };
+  const chooseSupplement = () => {
+    if (canSupplement && !loading && !uploadRequest.current) fileInput.current?.click();
+  };
+  const supplementInput = canSupplement && <input ref={fileInput} type="file" hidden aria-label={`选择${uploadLabel}`} accept={isImage ? "image/png,image/jpeg,image/gif,image/webp,image/bmp" : undefined} onChange={(event) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (file) void upload(file);
+  }} />;
   if (attachment.kind === "image") {
     // A changed credential or content hash owns a fresh request and URL lifetime.
-    return <ImageAttachment key={JSON.stringify([token, attachment.contentHash])} token={token} attachment={attachment} />;
+    return <><ImageAttachment key={JSON.stringify([token, attachment.contentHash])} token={token} attachment={attachment} supplement={canSupplement ? { onChoose: chooseSupplement, uploading: loading } : undefined} />{supplementInput}{error && <p className="attachment-status" role="alert">{error}</p>}</>;
   }
   if (attachment.kind === "audio") {
     return <VoiceAttachment key={`${token}:${attachment.contentHash || attachment.name}`} token={token} attachment={attachment} transcript={transcript} />;
   }
   const executable = /\.(exe|msi|msp|com|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|scr|hta|lnk|reg|cpl)$/i.test(attachment.name);
   return <div className="file-attachment">
-    <button className={error ? "file-card unavailable" : "file-card"} type="button" onClick={() => executable ? setConfirmRun(true) : void open()} disabled={!attachment.contentHash || loading} aria-label={`打开附件 ${attachment.name}`} title={attachment.contentHash ? `打开 ${attachment.name}` : "未采集附件内容"}>
+    <button className={`file-card${canSupplement ? " supplementable" : ""}${error ? " unavailable" : ""}`} type="button" onClick={() => canSupplement ? chooseSupplement() : executable ? setConfirmRun(true) : void open()} disabled={(!attachment.contentHash && !canSupplement) || loading} aria-busy={loading} aria-label={canSupplement ? uploadLabel : `打开附件 ${attachment.name}`} title={canSupplement ? "点击补传文件" : attachment.contentHash ? `打开 ${attachment.name}` : "未采集附件内容"}>
       <span className="file-icon"><FileText size={20} /></span>
-      <span><strong>{attachment.name}</strong><small>{loading ? "正在处理…" : attachment.meta}</small></span>
-      <ExternalLink size={17} />
+      <span><strong>{attachment.name}</strong><small>{canSupplement ? loading ? "正在上传…" : "点击补传文件" : loading ? "正在处理…" : attachment.meta}</small></span>
+      {canSupplement ? <Upload size={17} /> : <ExternalLink size={17} />}
     </button>
     {attachment.contentHash
       ? <button className="attachment-save" type="button" disabled={loading} onClick={() => void open(true)} aria-label={`保存附件 ${attachment.name}`}><Download size={13} />保存附件</button>
-      : <p className="attachment-status" role="status">未采集附件内容。请在企业微信中下载源文件，再使用“包含全内容”重新采集。</p>}
+      : !canSupplement && <p className="attachment-status" role="status">未采集附件内容。请在企业微信中下载源文件，再使用“包含全内容”重新采集。</p>}
+    {supplementInput}
     {error && <p className="attachment-status" role="alert">{error}</p>}
     {confirmRun && <div className="modal-backdrop" role="presentation"><section className="modal-card" role="dialog" aria-modal="true" aria-label="确认运行附件" onKeyDown={(event) => { if (event.key === "Escape") setConfirmRun(false); }}><h2>确认运行附件</h2><p>即将运行 {attachment.name}，可能启动安装程序或修改系统。请确认文件来源可信。</p><div className="modal-actions"><button className="secondary-button" type="button" autoFocus onClick={() => setConfirmRun(false)}>取消</button><button className="primary-button" type="button" onClick={() => { setConfirmRun(false); void open(); }}>确认运行</button></div></section></div>}
   </div>;

@@ -55,6 +55,40 @@ pub enum MediaIntegrity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualMediaSupplementV1 {
+    pub uploaded_at: DateTime<Utc>,
+    pub file_name: String,
+    pub source_verified: bool,
+}
+
+pub fn valid_media_file_name(name: &str) -> bool {
+    if name.trim().is_empty()
+        || name.chars().count() > 240
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MediaRefV1 {
     pub content_hash: Option<String>,
     pub original_name: Option<String>,
@@ -63,6 +97,17 @@ pub struct MediaRefV1 {
     pub source_locator: String,
     pub integrity: MediaIntegrity,
     pub missing_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_supplement: Option<ManualMediaSupplementV1>,
+}
+
+impl MediaRefV1 {
+    pub fn display_name(&self) -> Option<&str> {
+        self.manual_supplement
+            .as_ref()
+            .map(|supplement| supplement.file_name.as_str())
+            .or(self.original_name.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -103,6 +148,37 @@ impl MessageV1 {
         ] {
             if value.trim().is_empty() {
                 return Err(DomainError::MissingField(name));
+            }
+        }
+        for media in &self.media {
+            let Some(supplement) = &media.manual_supplement else {
+                continue;
+            };
+            let valid_mime = match self.message_type {
+                MessageType::Image => {
+                    matches!(
+                        media.mime_type.as_deref(),
+                        Some("image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp")
+                    ) && media.size_bytes.is_some_and(|size| size > 0)
+                }
+                MessageType::File => media.mime_type.as_deref() == Some("application/octet-stream"),
+                _ => false,
+            };
+            if !valid_mime
+                || media.integrity != MediaIntegrity::Verified
+                || media.missing_reason.is_some()
+                || !media.size_bytes.is_some_and(|size| size <= i64::MAX as u64)
+                || !media.content_hash.as_deref().is_some_and(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                || !valid_media_file_name(&supplement.file_name)
+            {
+                return Err(DomainError::InvalidRelationship(
+                    "invalid manual media supplement",
+                ));
             }
         }
         Ok(())

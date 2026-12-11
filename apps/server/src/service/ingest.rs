@@ -83,10 +83,7 @@ async fn import_enterprise_work(
         receive_file_with_progress(
             &state.data_root,
             body,
-            "wca",
-            MAX_CLIENT_EXPORT_BYTES,
-            IMPORT_IDLE_TIMEOUT,
-            IMPORT_RECEIVE_TIMEOUT,
+            ReceiveOptions::import("wca"),
             Some(task),
         )
         .await?
@@ -155,10 +152,7 @@ pub(crate) async fn receive_collector_upload(
         let file = receive_file_with_progress(
             &state.data_root,
             body,
-            "wca",
-            MAX_CLIENT_EXPORT_BYTES,
-            IMPORT_IDLE_TIMEOUT,
-            IMPORT_RECEIVE_TIMEOUT,
+            ReceiveOptions::import("wca"),
             Some(&task),
         )
         .await?;
@@ -176,7 +170,7 @@ pub(crate) async fn receive_collector_upload(
     process_enterprise_import(state, file, Some(owner), Some(task), permit, Some(identity)).await
 }
 
-struct ImportFile(PathBuf);
+pub(crate) struct ImportFile(pub(crate) PathBuf);
 
 impl Drop for ImportFile {
     fn drop(&mut self) {
@@ -276,10 +270,7 @@ async fn import_json_work(
         receive_file_with_progress(
             &state.data_root,
             body,
-            "json",
-            MAX_CLIENT_EXPORT_BYTES,
-            IMPORT_IDLE_TIMEOUT,
-            IMPORT_RECEIVE_TIMEOUT,
+            ReceiveOptions::import("json"),
             Some(task),
         )
         .await?
@@ -368,10 +359,8 @@ fn ingest_export_with_progress(
         let revision = store.summary().map_err(ApiError::from_store)?.revision;
         (total, revision)
     };
-    // Keep the latest revision even when the workspace page is not currently
-    // listening. `send` drops the value when there are no receivers, which
-    // made the first collector upload invisible until a later upload.
-    state.archive_update.send_replace(revision);
+    // Concurrent writes can finish reporting in a different order than commits.
+    state.advance_archive_revision(revision);
     let completed_at = Utc::now().to_rfc3339();
     Ok(Json(ImportResponse {
         export_id,
@@ -573,38 +562,82 @@ pub(crate) async fn receive_file(
     receive_file_with_progress(
         root,
         body,
-        extension,
-        limit,
-        idle_timeout,
-        total_timeout,
+        ReceiveOptions {
+            extension,
+            limit,
+            idle_timeout,
+            total_timeout,
+            allow_empty: false,
+        },
         None,
     )
     .await
 }
 
-async fn receive_file_with_progress(
+pub(crate) async fn receive_supplement_file(
     root: &Path,
     body: Body,
-    extension: &str,
+) -> Result<ImportFile, ApiError> {
+    receive_file_with_progress(
+        root,
+        body,
+        ReceiveOptions {
+            allow_empty: true,
+            ..ReceiveOptions::import("media")
+        },
+        None,
+    )
+    .await
+    .map(ImportFile)
+}
+
+struct ReceiveOptions<'a> {
+    extension: &'a str,
     limit: u64,
     idle_timeout: Duration,
     total_timeout: Duration,
+    allow_empty: bool,
+}
+
+impl<'a> ReceiveOptions<'a> {
+    fn import(extension: &'a str) -> Self {
+        Self {
+            extension,
+            limit: MAX_CLIENT_EXPORT_BYTES,
+            idle_timeout: IMPORT_IDLE_TIMEOUT,
+            total_timeout: IMPORT_RECEIVE_TIMEOUT,
+            allow_empty: false,
+        }
+    }
+}
+
+async fn receive_file_with_progress(
+    root: &Path,
+    body: Body,
+    options: ReceiveOptions<'_>,
     task: Option<&Task>,
 ) -> Result<PathBuf, ApiError> {
+    let ReceiveOptions {
+        extension,
+        limit,
+        idle_timeout,
+        total_timeout,
+        allow_empty,
+    } = options;
     let import_root = root.join("imports");
     tokio::fs::create_dir_all(&import_root)
         .await
         .map_err(|_| ApiError::store())?;
     let complete = import_root.join(format!("{}.{extension}", Uuid::new_v4()));
     let partial = complete.with_extension(format!("{extension}.partial"));
-    let mut output = tokio::fs::OpenOptions::new()
+    let output = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&partial)
-        .await
         .map_err(|_| ApiError::store())?;
     // Register cleanup only after exclusive creation succeeds.
     let _partial_cleanup = ImportFile(partial.clone());
+    let mut output = tokio::fs::File::from_std(output);
     let mut received = 0_u64;
     let mut stream = body.into_data_stream();
     let total_deadline = Instant::now() + total_timeout;
@@ -638,12 +671,11 @@ async fn receive_file_with_progress(
         }
         idle_deadline = Instant::now() + idle_timeout;
     }
-    if received == 0 || output.sync_all().await.is_err() {
+    if !allow_empty && received == 0 {
         return Err(ApiError::invalid_export());
     }
+    output.sync_all().await.map_err(|_| ApiError::store())?;
     drop(output);
-    tokio::fs::rename(&partial, &complete)
-        .await
-        .map_err(|_| ApiError::store())?;
+    std::fs::rename(&partial, &complete).map_err(|_| ApiError::store())?;
     Ok(complete)
 }

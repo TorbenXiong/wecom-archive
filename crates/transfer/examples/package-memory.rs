@@ -94,6 +94,7 @@ fn fixture(media_bytes: usize) -> ClientExportV1 {
             source_locator: format!("sha256:{hash}"),
             integrity: MediaIntegrity::Verified,
             missing_reason: None,
+            manual_supplement: None,
         }],
         raw_type: "synthetic".into(),
         raw_payload: serde_json::json!({"synthetic": true}),

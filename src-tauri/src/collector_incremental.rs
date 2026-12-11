@@ -870,6 +870,7 @@ mod tests {
                     source_locator: format!("sha256:{hash}"),
                     integrity: archive_domain::MediaIntegrity::Verified,
                     missing_reason: None,
+                    manual_supplement: None,
                 }];
                 blobs.push(archive_domain::MediaBlobV1 {
                     content_hash: hash,
