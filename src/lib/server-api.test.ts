@@ -72,6 +72,19 @@ it("retains the task identity when cancellation happens before start responds", 
   await expect(createServerExport("synthetic-token", { scope: "entire_archive", format: "json" }, controller.signal)).resolves.toEqual(completed);
 });
 
+it("allows a smaller selection after the server rejects an oversized export before registration", async () => {
+  const mock = vi.fn(async () => new Response("request body too large", { status: 413 }));
+  vi.stubGlobal("fetch", mock);
+  const request = {
+    scope: "selected_conversations" as const, format: "json" as const,
+    conversationIds: Array.from({ length: 6000 }, (_, i) => `synthetic-conversation-${i}`),
+  };
+  await expect(createServerExport("synthetic-token", request)).rejects.toMatchObject({
+    code: "EXPORT_REQUEST_TOO_LARGE", status: 413, message: expect.stringContaining("分批导出"),
+  });
+  expect(mock).toHaveBeenCalledTimes(1);
+});
+
 it("loads every conversation page beyond the server page limit", async () => {
   const rows = Array.from({ length: 201 }, (_, index): ServerConversation => ({
     conversation_id: `conversation-${index + 1}`,
@@ -92,4 +105,67 @@ it("loads every conversation page beyond the server page limit", async () => {
   expect(result).toHaveLength(201);
   expect(fetchMock).toHaveBeenCalledTimes(2);
   expect(fetchMock.mock.calls[1][0]).toContain("offset=200");
+});
+
+function directoryRows(count: number): ServerConversation[] {
+  return Array.from({ length: count }, (_, i) => ({
+    conversation_id: `synthetic-${i}`, last_message_at: "2026-10-01T00:00:00Z",
+    message_count: 1, media_count: 0, participant_count: 2,
+  }));
+}
+
+it("continues after short pages using the number actually returned when the total is known", async () => {
+  const rows = directoryRows(5665);
+  const offsets: number[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const offset = Number(new URL(String(input), "http://localhost").searchParams.get("offset"));
+    offsets.push(offset);
+    return Response.json(rows.slice(offset, offset + 50));
+  }));
+  const onProgress = vi.fn();
+  const result = await listConversations("synthetic", undefined, { total: rows.length, onProgress });
+  expect(result).toEqual(rows);
+  expect(offsets).toHaveLength(114);
+  expect(offsets.at(-1)).toEqual(5650);
+  expect(onProgress).toHaveBeenLastCalledWith(5665, 5665);
+});
+
+it("retries a failed page at its original offset instead of starting the directory over", async () => {
+  const rows = directoryRows(265);
+  const mock = vi.fn()
+    .mockResolvedValueOnce(Response.json(rows.slice(0, 200)))
+    .mockResolvedValueOnce(new Response(null, { status: 502 }))
+    .mockResolvedValueOnce(Response.json(rows.slice(200, 250)))
+    .mockResolvedValueOnce(Response.json(rows.slice(250)));
+  vi.stubGlobal("fetch", mock);
+  const result = await listConversations("synthetic", undefined, { total: rows.length, onProgress: vi.fn() });
+  expect(result).toEqual(rows);
+  expect(mock.mock.calls.map(([url]) => String(url).split("?")[1])).toEqual([
+    "limit=200&offset=0", "limit=200&offset=200", "limit=50&offset=200", "limit=50&offset=250",
+  ]);
+});
+
+it("reports incomplete repeated pages without returning a partial directory or looping", async () => {
+  const mock = vi.fn(async () => Response.json(directoryRows(50)));
+  vi.stubGlobal("fetch", mock);
+  await expect(listConversations("synthetic", undefined, { total: 100, onProgress: vi.fn() }))
+    .rejects.toThrow("读到 50 个，预计 100 个");
+  expect(mock).toHaveBeenCalledTimes(2);
+});
+
+it("reports access problems without retrying or exposing server details", async () => {
+  const mock = vi.fn(async () => Response.json({ message: "synthetic private details" }, { status: 401 }));
+  vi.stubGlobal("fetch", mock);
+  await expect(listConversations("synthetic", undefined, { total: 51, onProgress: vi.fn() }))
+    .rejects.toThrow("归档服务拒绝访问，请检查访问令牌和工作台权限。");
+  expect(mock).toHaveBeenCalledTimes(1);
+});
+
+it("identifies where a persistent gateway failure stopped loading", async () => {
+  const mock = vi.fn().mockResolvedValueOnce(Response.json(directoryRows(200)))
+    .mockImplementation(async () => new Response(null, { status: 502 }));
+  vi.stubGlobal("fetch", mock);
+  await expect(listConversations("synthetic", undefined, { total: 201, onProgress: vi.fn() }))
+    .rejects.toThrow("第 201 个会话开始读取失败（HTTP 502）。请保持桌面版");
+  expect(mock).toHaveBeenCalledTimes(4);
 });

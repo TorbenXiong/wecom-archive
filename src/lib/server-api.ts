@@ -355,6 +355,10 @@ async function request<T>(path: string, token: string, init?: RequestInit): Prom
     },
   });
   if (!response.ok) {
+    // Axum can reject the body before the handler returns a structured error.
+    if (response.status === 413 && (path === "/api/v1/exports/start" || path === "/api/v1/exports")) {
+      throw new ServerApiError("所选会话过多，请缩小范围后分批导出。", 413, "EXPORT_REQUEST_TOO_LARGE");
+    }
     const detail = await response.json().catch(() => ({})) as ServerError;
     if (response.status === 401 || detail.code === "SUPER_ADMIN_REQUIRED") clearMediaCache(token);
     throw new ServerApiError(detail.message || `服务端请求失败（${response.status}）`, response.status, detail.code);
@@ -435,20 +439,63 @@ export function getLocalCollectionProgress(token: string, signal?: AbortSignal):
   return boundedRequest<LocalCollectionProgress>("/api/v1/collections/local/progress", token, signal);
 }
 
-export async function listConversations(token: string, signal?: AbortSignal): Promise<ServerConversation[]> {
-  const pageSize = 200;
+export class ConversationDirectoryError extends Error {}
+
+interface DirectoryOptions {
+  total: number;
+  onProgress: (loaded: number, total: number) => void;
+}
+
+function checkDirectoryFailure(error: unknown, offset: number, lastAttempt: boolean) {
+  const status = error instanceof ServerApiError ? error.status : undefined;
+  if (status === 401 || status === 403) {
+    throw new ConversationDirectoryError("归档服务拒绝访问，请检查访问令牌和工作台权限。");
+  }
+  if (!lastAttempt && (!status || status >= 500 || status === 408 || status === 429)) return;
+  const reason = status ? `HTTP ${status}`
+    : error instanceof SyntaxError ? "响应格式异常"
+    : error instanceof DOMException && error.name === "TimeoutError" ? "请求超时" : "连接中断";
+  const hint = !status || [502, 503, 504].includes(status)
+    ? "请保持桌面版「企业微信记录归档」运行后重试。" : "请稍后重试。";
+  throw new ConversationDirectoryError(`从第 ${offset + 1} 个会话开始读取失败（${reason}）。${hint}`);
+}
+
+export async function listConversations(token: string, signal?: AbortSignal, options?: DirectoryOptions): Promise<ServerConversation[]> {
+  let pageSize = 200;
   const conversations: ServerConversation[] = [];
   const seen = new Set<string>();
-  for (let offset = 0; ; offset += pageSize) {
-    const page = await listConversationPage(token, offset, signal, pageSize);
-    let added = 0;
+  let offset = 0;
+  options?.onProgress(0, options.total);
+  while (!options || conversations.length < options.total) {
+    let page: ServerConversation[];
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      try {
+        page = await listConversationPage(token, offset, signal, pageSize);
+        if (!Array.isArray(page)) throw new SyntaxError("Invalid directory response");
+        if (page.length || !options || attempt === 2) break;
+      } catch (error) {
+        signal?.throwIfAborted();
+        checkDirectoryFailure(error, offset, attempt === 2);
+      }
+      // Keep completed pages and retry this offset with the sidebar's smaller batch.
+      pageSize = CONVERSATION_PAGE_SIZE;
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+    const previous = conversations.length;
     for (const conversation of page) {
       if (seen.has(conversation.conversation_id)) continue;
       seen.add(conversation.conversation_id);
       conversations.push(conversation);
-      added += 1;
     }
-    if (page.length < pageSize || added === 0) break;
+    if (conversations.length === previous) break;
+    options?.onProgress(conversations.length, options.total);
+    if (!options && page.length < pageSize) break;
+    // A short page need not be the last page when the directory has a known size.
+    offset += page.length;
+  }
+  if (options && conversations.length !== options.total) {
+    throw new ConversationDirectoryError(`目录数量不一致，读到 ${conversations.length} 个，预计 ${options.total} 个。请重新加载。`);
   }
   return conversations;
 }
@@ -456,7 +503,7 @@ export async function listConversations(token: string, signal?: AbortSignal): Pr
 export const CONVERSATION_PAGE_SIZE = 50;
 
 export function listConversationPage(token: string, offset = 0, signal?: AbortSignal, limit = CONVERSATION_PAGE_SIZE): Promise<ServerConversation[]> {
-  return request<ServerConversation[]>(`/api/v1/conversations?limit=${limit}&offset=${offset}`, token, { signal });
+  return boundedRequest<ServerConversation[]>(`/api/v1/conversations?limit=${limit}&offset=${offset}`, token, signal);
 }
 
 export function listConversationParticipants(token: string, conversationId: string, signal?: AbortSignal): Promise<ServerParticipant[]> {

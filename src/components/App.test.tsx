@@ -317,7 +317,7 @@ describe("archive workspace", () => {
       if (url.pathname.endsWith("/archive/summary")) return Response.json({ conversation_count: 51, message_count: 51, media_count: 0, revision });
       if (url.pathname === "/api/v1/conversations") {
         const offset = Number(url.searchParams.get("offset"));
-        return Response.json(rows.slice(offset, offset + 50));
+        return Response.json(rows.slice(offset, offset + Number(url.searchParams.get("limit"))));
       }
       return apiFetch(input, init);
     });
@@ -339,6 +339,49 @@ describe("archive workspace", () => {
     const dialog = screen.getByRole("dialog", { name: "准备导出" });
     fireEvent.click(within(dialog).getByRole("radio", { name: "按会话（多选）" }));
     expect(within(dialog).getByText("分页会话 51").closest("label")?.querySelector("input")).toBeChecked();
+    await waitFor(() => expect(within(dialog).getByText("全选匹配")).toBeEnabled());
+  });
+
+  it("exports exactly the matching groups across API and picker pages without expanding the sidebar", async () => {
+    installApiMock();
+    const apiFetch = vi.mocked(fetch).getMockImplementation()!;
+    const rows = Array.from({ length: 405 }, (_, index) => ({
+      conversation_id: index % 2 ? `S:${index}` : `R:${index}`,
+      display_name: `合成服务 ${index}`, conversation_type: "direct",
+      last_message_at: "2026-11-01T00:00:00Z", message_count: 1, media_count: 0, participant_count: 0,
+    }));
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/archive/summary")) return Response.json({
+        conversation_count: rows.length, message_count: rows.length, media_count: 0, revision: 1,
+      });
+      if (url.pathname.endsWith("/participants")) return Response.json([]);
+      if (url.pathname === "/api/v1/conversations") {
+        const offset = Number(url.searchParams.get("offset"));
+        return Response.json(rows.slice(offset, offset + Number(url.searchParams.get("limit"))));
+      }
+      return apiFetch(input, init);
+    });
+    render(<App />);
+    await connect("合成服务 0");
+    const pane = screen.getByRole("complementary", { name: "会话列表" });
+    fireEvent.click(within(pane).getByText("导出"));
+    const dialog = within(screen.getByRole("dialog", { name: "准备导出" }));
+    fireEvent.click(dialog.getByLabelText("按会话（多选）"));
+    fireEvent.click(await dialog.findByRole("button", { name: /群会话 203/ }));
+    fireEvent.click(dialog.getByText("反选匹配"));
+    expect(dialog.getByText("匹配 203 个 · 共选 202 个")).toBeInTheDocument();
+    fireEvent.click(dialog.getByText("下一页"));
+    fireEvent.click(dialog.getByText("下一页"));
+    expect(dialog.getByText("合成服务 404").closest("label")!.querySelector("input")).toBeChecked();
+    expect(within(pane).queryByText("合成服务 404")).not.toBeInTheDocument();
+    fireEvent.click(dialog.getByText("开始导出"));
+    const sent = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/exports/start"));
+    expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({
+      scope: "selected_conversations",
+      conversationIds: rows.filter((_, i) => i > 0 && i % 2 === 0).map((row) => row.conversation_id),
+    });
+    await waitFor(() => expect(dialog.getByText("开始导出")).toBeEnabled());
   });
 
   it("shows the export directory in the export dialog instead of the conversation toolbar", async () => {
