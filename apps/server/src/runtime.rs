@@ -36,6 +36,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+// Selected-conversation exports can contain thousands of IDs. Keep the
+// request bounded without imposing the smaller local-export options limit.
+const EXPORT_REQUEST_LIMIT: usize = 1024 * 1024;
+
 struct PreparedServer {
     address: SocketAddr,
     token: Zeroizing<String>,
@@ -346,11 +350,11 @@ fn prepare_server(
         )
         .route(
             "/api/v1/exports",
-            post(create_export_job).layer(DefaultBodyLimit::max(64 * 1024)),
+            post(create_export_job).layer(DefaultBodyLimit::max(EXPORT_REQUEST_LIMIT)),
         )
         .route(
             "/api/v1/exports/start",
-            post(start_export_job).layer(DefaultBodyLimit::max(64 * 1024)),
+            post(start_export_job).layer(DefaultBodyLimit::max(EXPORT_REQUEST_LIMIT)),
         )
         .route(
             "/api/v1/exports/local",
