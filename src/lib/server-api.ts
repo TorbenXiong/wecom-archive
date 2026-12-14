@@ -405,8 +405,8 @@ export function resumeArchiveTaskStatus(token: string, taskId: string, kind: Arc
   return resumeArchiveTask(taskId, kind, (signal) => getArchiveTaskStatus(token, taskId, signal), archiveTaskFailure, onProgress);
 }
 
-export function getArchiveSummary(token: string): Promise<ServerArchiveSummary> {
-  return request<ServerArchiveSummary>("/api/v1/archive/summary", token);
+export function getArchiveSummary(token: string, signal?: AbortSignal): Promise<ServerArchiveSummary> {
+  return boundedRequest<ServerArchiveSummary>("/api/v1/archive/summary", token, signal);
 }
 
 export function getServerHealth(signal?: AbortSignal): Promise<ServerHealth> {
@@ -446,6 +446,23 @@ interface DirectoryOptions {
   onProgress: (loaded: number, total: number) => void;
 }
 
+export async function loadExportConversations(token: string, signal: AbortSignal, onProgress: DirectoryOptions["onProgress"]) {
+  // Offset pages must be read from the same archive revision, including on a manual retry.
+  try {
+    const before = await getArchiveSummary(token, signal);
+    const rows = await listConversations(token, signal, { total: before.conversation_count, onProgress });
+    const after = await getArchiveSummary(token, signal);
+    if (before.revision !== after.revision || rows.length !== after.conversation_count) {
+      throw new ConversationDirectoryError("读取期间归档已更新，请重新加载会话目录。");
+    }
+    return rows;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof ConversationDirectoryError) throw error;
+    throw new ConversationDirectoryError("无法核对归档摘要，请重新加载会话目录。");
+  }
+}
+
 function checkDirectoryFailure(error: unknown, offset: number, lastAttempt: boolean) {
   const status = error instanceof ServerApiError ? error.status : undefined;
   if (status === 401 || status === 403) {
@@ -472,7 +489,9 @@ export async function listConversations(token: string, signal?: AbortSignal, opt
       signal?.throwIfAborted();
       try {
         page = await listConversationPage(token, offset, signal, pageSize);
-        if (!Array.isArray(page)) throw new SyntaxError("Invalid directory response");
+        if (!Array.isArray(page) || page.some((row) => typeof row?.conversation_id !== "string" || !row.conversation_id.trim())) {
+          throw new SyntaxError("Invalid directory response");
+        }
         if (page.length || !options || attempt === 2) break;
       } catch (error) {
         signal?.throwIfAborted();

@@ -9,8 +9,7 @@ export type LoadExportDirectory = (
 ) => Promise<ConversationSummary[]>;
 
 interface PickerProps {
-  conversations: ConversationSummary[];
-  loadDirectory?: LoadExportDirectory;
+  directory: ReturnType<typeof useExportDirectory>;
   disabled: boolean;
   selected: ReadonlyMap<string, ConversationSummary>;
   onChange: (next: Map<string, ConversationSummary>) => void;
@@ -30,7 +29,7 @@ function keywords(value: string) {
   return value.toLowerCase().split(/[\s,，、]+/).filter(Boolean);
 }
 
-function useDirectory(load?: LoadExportDirectory) {
+export function useExportDirectory(load: LoadExportDirectory | undefined, conversations: ConversationSummary[]) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<{
     source: LoadExportDirectory;
@@ -39,7 +38,10 @@ function useDirectory(load?: LoadExportDirectory) {
     progress?: string;
   }>();
   useEffect(() => {
-    if (!load) return;
+    if (!load) {
+      setResult(undefined);
+      return;
+    }
     const controller = new AbortController();
     load(controller.signal, (loaded, total) => {
       if (!controller.signal.aborted) setResult({ source: load, progress: `${loaded} / ${total}` });
@@ -55,8 +57,10 @@ function useDirectory(load?: LoadExportDirectory) {
   }, [load, attempt]);
 
   const current = result?.source === load ? result : undefined;
+  const rows = current?.rows ?? conversations;
+  const byId = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
   return {
-    rows: current?.rows,
+    byId,
     loading: Boolean(load && !current?.rows && !current?.error),
     progress: current?.progress,
     error: current?.error,
@@ -64,8 +68,7 @@ function useDirectory(load?: LoadExportDirectory) {
   };
 }
 
-export function ExportConversationPicker({ conversations, loadDirectory, disabled, selected, onChange }: PickerProps) {
-  const directory = useDirectory(loadDirectory);
+export function ExportConversationPicker({ directory, disabled, selected, onChange }: PickerProps) {
   const [filters, setFilters] = useState(emptyFilters);
   const [page, setPage] = useState(0);
   const list = useRef<HTMLDivElement>(null);
@@ -76,10 +79,10 @@ export function ExportConversationPicker({ conversations, loadDirectory, disable
   };
   const choices = useMemo(() => {
     // A sidebar refresh can drop selected rows from the visible page. Keep them editable.
-    const rows = new Map((directory.rows ?? conversations).map((row) => [row.id, row]));
-    for (const [id, row] of selected) if (!rows.has(id)) rows.set(id, row);
-    return Array.from(rows.values());
-  }, [directory.rows, conversations, selected]);
+    const rows = Array.from(directory.byId.values());
+    for (const [id, row] of selected) if (!directory.byId.has(id)) rows.push(row);
+    return rows;
+  }, [directory.byId, selected]);
   const kinds = useMemo(() => {
     const counts = new Map<string, number>();
     for (const row of choices) {
@@ -92,7 +95,9 @@ export function ExportConversationPicker({ conversations, loadDirectory, disable
   const exclude = keywords(filters.exclude);
   const min = Number(filters.minimum);
   const max = filters.maximum ? Number(filters.maximum) : Infinity;
-  const invalidRange = min < 0 || min > max || !Number.isInteger(min) || (filters.maximum !== "" && !Number.isInteger(max));
+  const invalidRange = min > max || [filters.minimum, filters.maximum].some(
+    (value) => value !== "" && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))),
+  );
   const matches = invalidRange ? [] : choices.filter((row) => {
     if (filters.kinds.length && !filters.kinds.includes(conversationKindLabel(row))) return false;
     if (row.messageCount < min || row.messageCount > max) return false;
@@ -107,7 +112,7 @@ export function ExportConversationPicker({ conversations, loadDirectory, disable
   const incomplete = directory.loading || Boolean(directory.error);
   const noBatch = incomplete || matches.length === 0;
 
-  function select(action: "replace" | "add" | "invert" | "remove", rows = matches) {
+  function select(action: "replace" | "add" | "invert" | "remove", rows: ConversationSummary[]) {
     const next = action === "replace" ? new Map<string, ConversationSummary>() : new Map(selected);
     for (const row of rows) {
       if (action === "remove" || (action === "invert" && next.has(row.id))) next.delete(row.id);
@@ -137,9 +142,9 @@ export function ExportConversationPicker({ conversations, loadDirectory, disable
     </div>
     <div className="picker-filters">
       消息数
-      <input type="number" aria-label="最少消息数" min="0" placeholder="最少" value={filters.minimum} onChange={(event) => update({ minimum: event.target.value })} />
+      <input inputMode="numeric" aria-label="最少消息数" placeholder="最少" value={filters.minimum} onChange={(event) => update({ minimum: event.target.value })} />
       至
-      <input type="number" aria-label="最多消息数" min="0" placeholder="最多" value={filters.maximum} onChange={(event) => update({ maximum: event.target.value })} />
+      <input inputMode="numeric" aria-label="最多消息数" placeholder="最多" value={filters.maximum} onChange={(event) => update({ maximum: event.target.value })} />
       <select aria-label="选择状态" value={filters.selection} onChange={(event) => update({ selection: event.target.value })}>
         <option value="all">全部状态</option>
         <option value="selected">只看已选</option>
@@ -150,10 +155,10 @@ export function ExportConversationPicker({ conversations, loadDirectory, disable
     {directory.loading && <div role="status">正在加载会话目录 {directory.progress}，完成后可批量选择…</div>}
     {directory.error && <div role="alert">{directory.error} 批量选择已暂停。<button type="button" onClick={directory.retry}>重新加载</button></div>}
     <div className="picker-actions">
-      <button type="button" className="picker-replace" disabled={noBatch} onClick={() => select("replace")} title="替换已有选择，只导出符合当前条件的会话">仅选匹配</button>
-      <button type="button" disabled={noBatch || matchedSelected === matches.length} onClick={() => select("add")} title="保留原有选择，追加所有匹配会话">全选匹配</button>
-      <button type="button" disabled={noBatch} onClick={() => select("invert")}>反选匹配</button>
-      <button type="button" disabled={incomplete || !matchedSelected} onClick={() => select("remove")}>取消匹配</button>
+      <button type="button" className="picker-replace" disabled={noBatch} onClick={() => select("replace", matches)} title="替换已有选择，只导出符合当前条件的会话">仅选匹配</button>
+      <button type="button" disabled={noBatch || matchedSelected === matches.length} onClick={() => select("add", matches)} title="保留原有选择，追加所有匹配会话">全选匹配</button>
+      <button type="button" disabled={noBatch} onClick={() => select("invert", matches)}>反选匹配</button>
+      <button type="button" disabled={incomplete || !matchedSelected} onClick={() => select("remove", matches)}>取消匹配</button>
       <button type="button" disabled={!selected.size} onClick={() => onChange(new Map())}>清空已选</button>
     </div>
     <div className="picker-summary" aria-live="polite">
