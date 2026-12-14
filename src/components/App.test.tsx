@@ -339,6 +339,7 @@ describe("archive workspace", () => {
     const dialog = screen.getByRole("dialog", { name: "准备导出" });
     fireEvent.click(within(dialog).getByRole("radio", { name: "按会话（多选）" }));
     expect(within(dialog).getByText("分页会话 51").closest("label")?.querySelector("input")).toBeChecked();
+    await waitFor(() => expect(within(dialog).getByText("全选匹配")).toBeEnabled());
   });
 
   it("shows the export directory in the export dialog instead of the conversation toolbar", async () => {

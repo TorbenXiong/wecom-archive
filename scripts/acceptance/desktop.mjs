@@ -7,6 +7,7 @@ import { timeoutCases } from "./import-timeouts.mjs";
 import { recoveryCases } from "./recovery.mjs";
 import { operationsCases } from "./archive-operations.mjs";
 import { mediaSupplementCases } from "./media-supplement.mjs";
+import { exportPickerCases } from "./export-picker.mjs";
 
 const root = await createRun();
 const executable = join(root, "app/WeComArchive.exe");
@@ -38,6 +39,8 @@ try {
     organizationId: binding.organizationId, keyId: binding.keyId, publicKeyHex: binding.publicKeyHex,
   }), { flag: "wx" });
   await runChild(join(repoRoot, "target/release/examples/acceptance-fixtures.exe"), [root]);
+  stage = "export-picker";
+  await exportPickerCases({ root, desktop, check });
   stage = "seed";
   for (let index = 0; index < 10; index++) {
     const result = await desktop.upload(main, `fixture-${index}.json`);

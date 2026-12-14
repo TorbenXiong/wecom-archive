@@ -212,7 +212,9 @@ export async function archiveCases({ desktop, main, fresh, check }) {
     for (const [scope, extra, count] of [
       ["current_conversation", { conversationId: "R:acceptance-000" }, 6009],
       ["current_filter", { conversationId: "R:acceptance-000", text: "shared-match", participantId: "acceptance-b", messageType: "file", mediaOnly: true }, 1],
-      ["selected_conversations", { conversationIds: ["R:acceptance-001", "R:acceptance-002"] }, 4],
+      // Exercise a selection larger than 64 KiB and ensure repeated IDs do not duplicate messages.
+      ["selected_conversations", { conversationIds: Array.from({ length: 4096 }, (_, i) =>
+        i % 2 ? "R:acceptance-001" : "R:acceptance-002") }, 4],
       ["date_range", { startDate: "2026-01-02", endDate: "2026-01-02" }, 201],
     ]) {
       const start = await api("/api/v1/exports/start", { scope, format: "json", simplify: false, pretty: false, dataRedaction: false, messageOrder: "descending", ...extra });

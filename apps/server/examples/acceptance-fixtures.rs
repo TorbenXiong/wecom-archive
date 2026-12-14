@@ -55,6 +55,50 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+fn write_picker_fixture(
+    root: &Path,
+    mut batch: ArchiveBatchV1,
+    participants: &[ParticipantV1],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let template = batch.messages.remove(0);
+    batch.batch_id = Uuid::from_u128(0xacce_0020);
+    let mut conversations = Vec::new();
+    for index in 0..405 {
+        let (prefix, kind) = if index % 2 == 0 {
+            ("R", "group")
+        } else {
+            ("Y", "system")
+        };
+        let id = format!("{prefix}:picker-{index:03}");
+        let name = if index % 4 == 0 { "答疑" } else { "售后" };
+        conversations.push(ConversationV1 {
+            conversation_id: id.clone(),
+            display_name: Some(format!("{name} {index:03}")),
+            conversation_type: Some(kind.into()),
+            participant_ids: vec!["acceptance-a".into()],
+        });
+        let mut message = template.clone();
+        message.collection_batch_id = batch.batch_id;
+        message.conversation_id = id;
+        message.stable_message_id = format!("picker-{index:03}");
+        message
+            .source_message_id
+            .clone_from(&message.stable_message_id);
+        message.sent_at += TimeDelta::seconds(index);
+        message.body_text = Some(format!("定位记录{index:03}"));
+        batch.messages.push(message);
+    }
+    let export = create_export_with_media(
+        "synthetic-acceptance",
+        vec![batch],
+        conversations,
+        participants.to_vec(),
+        Vec::new(),
+    )?;
+    write_importable_json_formatted(&export, &root.join("fixture-picker.json"), false)?;
+    Ok(())
+}
+
 fn generate(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let allowed = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/acceptance")
@@ -152,6 +196,9 @@ fn generate(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
             "collection_scope":{"source_ids":["synthetic-acceptance"], "conversation_ids":[], "starts_at":null,"ends_at":null,"message_types":[]},
             "cursor_before":null,"cursor_after":null,"messages":messages,"content_sha256":"synthetic",
             "retention":{"policy_id":null,"expires_at":null,"legal_hold":false}}))?;
+        if batch_index == 1 {
+            write_picker_fixture(&root, batch.clone(), &participants)?;
+        }
         let export = create_export_with_media(
             "synthetic-acceptance",
             vec![batch],
