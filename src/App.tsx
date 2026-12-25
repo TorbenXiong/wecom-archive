@@ -512,7 +512,7 @@ export default function App() {
       </div>}
       <span><i />受控访问 · 审计已启用</span>
     </footer>
-     {showExport && superAdminEnabled && <ExportDialog token={token} loadDirectory={loadExportDirectory} scope={scope} format={format} dataRedaction={exportDataRedaction} simplify={exportSimplify} pretty={exportPretty} conversationOrder={exportConversationOrder} messageOrder={exportMessageOrder} onConversationOrderChange={setExportConversationOrder} onMessageOrderChange={setExportMessageOrder} onSimplifyChange={setExportSimplify} onPrettyChange={setExportPretty} conversations={conversations} selectedConversationId={selectedId} onScopeChange={setScope} onFormatChange={setFormat} onDataRedactionChange={setExportDataRedaction} messageCount={scope === "entire_archive" || scope === "date_range" ? summary.message_count : scope === "current_filter" ? messages.length : scope === "selected_conversations" ? 0 : selectedConversation.messageCount} mediaCount={scope === "entire_archive" || scope === "date_range" ? summary.media_count : scope === "current_filter" ? messages.filter((message) => message.attachment).length : selectedConversation.mediaCount} onOpenDirectoryFailed={(error) => setToast({ message: error instanceof Error ? error.message : "无法打开导出目录。", tone: "error" })} onClose={() => setShowExport(false)} onConfirm={async (selection: ExportSelection, signal, onProgress, taskId) => { const result = await createServerExport(token, { scope, format, conversationId: selectedId || undefined, conversationIds: selection.conversationIds, startDate: selection.startDate, endDate: selection.endDate, dataRedaction: exportDataRedaction, simplify: exportSimplify, pretty: exportPretty, conversationOrder: exportConversationOrder, messageOrder: exportMessageOrder }, signal, onProgress, taskId); setShowExport(false); showExportCompleted(result, "服务端导出完成"); }} />}
+     {showExport && superAdminEnabled && <ExportDialog token={token} loadDirectory={loadExportDirectory} scope={scope} format={format} dataRedaction={exportDataRedaction} simplify={exportSimplify} pretty={exportPretty} conversationOrder={exportConversationOrder} messageOrder={exportMessageOrder} onConversationOrderChange={setExportConversationOrder} onMessageOrderChange={setExportMessageOrder} onSimplifyChange={setExportSimplify} onPrettyChange={setExportPretty} conversations={conversations} selectedConversationId={selectedId} onScopeChange={setScope} onFormatChange={setFormat} onDataRedactionChange={setExportDataRedaction} messageCount={scope === "entire_archive" || scope === "date_range" ? summary.message_count : scope === "current_filter" ? messages.length : scope === "selected_conversations" ? 0 : selectedConversation.messageCount} mediaCount={scope === "entire_archive" || scope === "date_range" ? summary.media_count : scope === "current_filter" ? messages.reduce((count, message) => count + (message.forwardedChat?.mediaCount ?? Number(!!message.attachment)), 0) : selectedConversation.mediaCount} onOpenDirectoryFailed={(error) => setToast({ message: error instanceof Error ? error.message : "无法打开导出目录。", tone: "error" })} onClose={() => setShowExport(false)} onConfirm={async (selection: ExportSelection, signal, onProgress, taskId) => { const result = await createServerExport(token, { scope, format, conversationId: selectedId || undefined, conversationIds: selection.conversationIds, startDate: selection.startDate, endDate: selection.endDate, dataRedaction: exportDataRedaction, simplify: exportSimplify, pretty: exportPretty, conversationOrder: exportConversationOrder, messageOrder: exportMessageOrder }, signal, onProgress, taskId); setShowExport(false); showExportCompleted(result, "服务端导出完成"); }} />}
     {showLocalCollectionSetup && !collectingLocal && <LocalCollectionSetupDialog dataRedaction={localCollectionDataRedaction} onDataRedactionChange={setLocalCollectionDataRedaction} onClose={() => setShowLocalCollectionSetup(false)} onCollect={(includeMedia) => { setShowLocalCollectionSetup(false); void collectLocal(includeMedia); }} />}
     {customRootIssue && !collectingLocal && <CustomSourceRootDialog message={customRootIssue.message} initialRoot={customRootIssue.attemptedRoot ?? ""} onClose={() => setCustomRootIssue(null)} onRetry={(root) => { void collectLocal(customRootIssue.includeMedia, root); }} />}
     <div className="archive-task-status-list">
@@ -572,10 +572,56 @@ function mapSearchConversation(result: GlobalSearchResult): ConversationSummary 
   };
 }
 
+interface ForwardedChatPayload {
+  title: string;
+  image_sources?: unknown;
+  items: Array<{ sender?: string | null; sent_at_utc?: string | null; text: string; images?: unknown; files?: unknown }>;
+}
+
+function isForwardedChat(value: unknown): value is ForwardedChatPayload {
+  return !!value && typeof value === "object"
+    && "title" in value && typeof value.title === "string" && !!value.title.trim()
+    && "items" in value && Array.isArray(value.items) && value.items.length > 0
+    && value.items.every((item) => item && typeof item.text === "string"
+      && (item.sender == null || typeof item.sender === "string") && (item.sent_at_utc == null || typeof item.sent_at_utc === "string"));
+}
+
+function mapForwardedChat(row: ServerMessage): MessageItem["forwardedChat"] {
+  const chat = row.raw_payload?.forwarded_chat;
+  if (row.raw_type?.trim() !== "4" || row.message_type !== "text" || !isForwardedChat(chat)) return;
+  const attachments = (positions: unknown, type: "image" | "file") => {
+    const result = new Map<number, NonNullable<MessageItem["attachment"]>>();
+    if (!Array.isArray(positions)) return result;
+    for (const position of positions) {
+      if (!Number.isSafeInteger(position?.line) || position.line < 0
+        || !Number.isSafeInteger(position.media_ordinal) || position.media_ordinal < 0) continue;
+      const media = row.media[position.media_ordinal];
+      if (media?.integrity !== "verified" || !/^[a-f0-9]{64}$/.test(media.content_hash || "")) continue;
+      const image = /^image\/(png|jpeg|gif|webp|bmp)$/.test(media.mime_type || "");
+      if (type === "file") {
+        if (!media.original_name || /[\\/:*?"<>|\r\n]/.test(media.original_name)
+          || (!image && media.mime_type !== "application/octet-stream")) continue;
+      } else if (!image) continue;
+      const attachment = mapAttachment(type, media);
+      const source = Array.isArray(chat.image_sources) && chat.image_sources[position.media_ordinal];
+      if (type === "image" && (source?.linked_preview === true || media.original_name?.startsWith("转发缩略图."))) {
+        attachment.meta = [formatBytes(media.size_bytes), "预览图"].filter(Boolean).join(" · ");
+      }
+      result.set(position.line, attachment);
+    }
+    return result;
+  };
+  const items = chat.items.map(({ sender, sent_at_utc, text, images, files }) => ({
+    sender, sent_at_utc, text, images: attachments(images, "image"), files: attachments(files, "file"),
+  }));
+  return { title: chat.title, items, mediaCount: row.media.length };
+}
+
 function mapMessage(row: ServerMessage): MessageItem {
   const senderId = row.sender_id || "system";
   const senderName = row.sender_name?.trim() || (row.sender_id ? `成员 ${shortIdentifier(row.sender_id)}` : "系统");
-  const media = row.media[0];
+  const forwardedChat = mapForwardedChat(row);
+  const media = forwardedChat ? undefined : row.media[0];
   const canSupplement = row.lifecycle === "active" && (row.message_type === "image" || row.message_type === "file") && media?.integrity === "missing" && !media.content_hash;
   return {
     id: row.stable_message_id,
@@ -592,6 +638,7 @@ function mapMessage(row: ServerMessage): MessageItem {
       || (row.message_type === "audio" ? (media ? undefined : "[语音消息]")
         : row.message_type === "unsupported" ? `[暂不支持的消息类型：${row.raw_type}]` : undefined),
     richSegments: row.raw_payload?.rich_segments,
+    forwardedChat,
     quote: row.quoted_message_id ? {
       id: row.quoted_message?.stable_message_id || row.quoted_message_id,
       sender: row.quoted_message?.sender_name?.trim() || (row.quoted_message?.sender_id ? `成员 ${shortIdentifier(row.quoted_message.sender_id)}` : "原消息"),

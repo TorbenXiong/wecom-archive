@@ -178,16 +178,40 @@ fn generate(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 message_type = "file";
             }
             let id = if batch_index == 0 { format!("acceptance-{index:05}") } else { format!("acceptance-update-{batch_index:02}") };
-            let body = if batch_index == 0 && index == 11 { "合成图片".into() }
+            let forwarded = batch_index == 0 && index == 17;
+            let body = if forwarded {
+                let blob = &blobs[0];
+                media.push(json!({"content_hash":null,"original_name":null,"mime_type":null,"size_bytes":null,
+                    "source_locator":"unavailable","integrity":"missing","missing_reason":"synthetic fixture"}));
+                for _ in 0..2 {
+                    media.push(json!({"content_hash":blob.content_hash,"original_name":"转发图片.png","mime_type":blob.mime_type,
+                        "size_bytes":blob.size_bytes,"source_locator":"synthetic","integrity":"verified","missing_reason":null}));
+                }
+                for (file, mime) in [(&blobs[1], "application/octet-stream"), (&blobs[0], "image/png")] {
+                    media.push(json!({"content_hash":file.content_hash,"original_name":file.original_name,"mime_type":mime,
+                        "size_bytes":file.size_bytes,"source_locator":"synthetic","integrity":"verified","missing_reason":null}));
+                }
+                "甲和乙的聊天记录\n甲：合成项目\n乙：[图片]\n甲：合成项目\n乙：转发末条 <script>示例</script>\n[图片]\n丙：[图片]\n[图片]\n图后文字\n甲：丁：[文件] fixture.txt\n[文件] fixture.png\n[文件] 未缓存.pdf".into()
+            } else if batch_index == 0 && index == 11 { "合成图片".into() }
                 else if batch_index == 0 && index == 15 { "shared-match".into() }
                 else { format!("合成项目记录 {id} {}", "验收内容 ".repeat(24)) };
+            let payload = if forwarded {
+                json!({"forwarded_chat":{"title":"甲和乙的聊天记录","image_sources":[{},{},{"linked_preview":true}],"items":[
+                    {"sender":"甲","text":"合成项目"},{"sender":"乙","sent_at_utc":"2026-01-01T00:00:00Z","text":"[图片]",
+                        "images":[{"line":0,"media_ordinal":0}]},
+                    {"sender":"甲","text":"合成项目"},{"sender":"乙","text":"转发末条 <script>示例</script>\n[图片]\n丙：[图片]\n[图片]\n图后文字",
+                        "images":[{"line":2,"media_ordinal":1},{"line":3,"media_ordinal":2}]},
+                    {"sender":"甲","text":"丁：[文件] fixture.txt\n[文件] fixture.png\n[文件] 未缓存.pdf",
+                        "files":[{"line":0,"media_ordinal":3},{"line":1,"media_ordinal":4}]}
+                ]}})
+            } else { json!({}) };
             json!({"schema_version":"message.v1", "source_kind":"synthetic", "source_instance_id":"synthetic-acceptance",
                 "source_message_id":id, "stable_message_id":id, "conversation_id":format!("R:acceptance-{conversation:03}"),
                 "sender_id":if index % 2 == 0 {"acceptance-a"} else {"acceptance-b"}, "sent_at":sent_at,
                 "direction":"incoming", "message_type":message_type, "body_text":body,
                 "quoted_message_id":if batch_index == 0 && index == 13 {Some("acceptance-00000")} else {None},
-                "lifecycle":"active", "media":media, "raw_type":if index == 14 {"16"} else {"synthetic"},
-                "raw_payload":{}, "parser_version":"synthetic-fixture.v1", "collection_batch_id":batch_id})
+                "lifecycle":"active", "media":media, "raw_type":if index == 14 {"16"} else if forwarded {"4"} else {"synthetic"},
+                "raw_payload":payload, "parser_version":"synthetic-fixture.v1", "collection_batch_id":batch_id})
         }).collect::<Vec<_>>();
         let batch: ArchiveBatchV1 = serde_json::from_value(json!({
             "schema_version":"archive-batch.v1", "batch_id":batch_id, "source_adapter":"synthetic", "source_instance_id":"synthetic-acceptance",

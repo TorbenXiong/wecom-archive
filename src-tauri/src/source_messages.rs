@@ -4,6 +4,8 @@ use crate::source_protobuf::{
     decode_wecom_rich_segments, decode_wecom_values, protobuf_fields,
 };
 
+pub(super) mod forwarded;
+
 pub(super) fn readable_message_payload(raw_type: &str, raw: &[u8]) -> serde_json::Value {
     if raw_type.trim() == "2063" {
         // The event may contain the original payload and unrelated numeric IDs.
@@ -33,6 +35,10 @@ pub(super) fn readable_message_payload(raw_type: &str, raw: &[u8]) -> serde_json
     }
     if raw_type.trim() == "16" {
         return wecom_voice_payload(raw).unwrap_or_else(|| serde_json::json!({}));
+    }
+    if raw_type.trim() == "4" {
+        // A generic protobuf text walk also picks up avatar URLs and resource metadata.
+        return forwarded::chat_payload(raw).unwrap_or_else(|| serde_json::json!({}));
     }
     let values = decode_wecom_values(raw);
     let text = if raw_type.trim() == "2" {

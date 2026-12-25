@@ -54,7 +54,7 @@ export function ImageAttachment({ token, attachment, supplement }: {
         if (abort.signal.aborted || !entries.some((entry) => entry.isIntersecting)) return;
         observer?.disconnect();
         void load().catch(() => undefined);
-      }, { root: element.closest(".message-scroll"), rootMargin: "120px 0px" });
+      }, { root: element.closest(".forwarded-dialog ol, .message-scroll"), rootMargin: "120px 0px" });
       observer.observe(element);
     }
     return () => {
@@ -79,6 +79,25 @@ export function ImageAttachment({ token, attachment, supplement }: {
       {objectUrl ? <img src={objectUrl} alt={attachment.name} decoding="async" /> : <div className="mini-layout"><span /><span /><span /><span /></div>}
       <div>{supplement ? <Upload size={15} /> : <Image size={15} />}{supplement ? supplement.uploading ? "正在上传…" : "点击补传图片" : loading ? "正在读取…" : error || (!attachment.contentHash ? "未采集图片内容" : objectUrl || attachment.supplemented ? attachment.meta : "点击加载图片")}</div>
     </button>
-    {previewOpen && objectUrl && <div className="media-preview-backdrop" role="presentation" onMouseDown={() => setPreviewOpen(false)}><section className="media-preview-dialog" role="dialog" aria-modal="true" aria-label={`图片预览 ${attachment.name}`} onMouseDown={(event) => event.stopPropagation()}><button type="button" aria-label="关闭图片预览" onClick={() => setPreviewOpen(false)}><X size={20} /></button><img src={objectUrl} alt={attachment.name} /><span>{attachment.name}</span></section></div>}
+    {previewOpen && objectUrl && <ImagePreview name={attachment.name} url={objectUrl} onClose={() => setPreviewOpen(false)} />}
   </>;
+}
+
+function ImagePreview({ name, url, onClose }: { name: string; url: string; onClose: () => void }) {
+  const preview = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = preview.current!;
+    if (dialog.showModal) dialog.showModal();
+    else dialog.open = true;
+  }, []);
+  const close = () => {
+    if (preview.current?.close) preview.current.close();
+    else onClose();
+  };
+  return <dialog ref={preview} className="media-preview-dialog" aria-label={`图片预览 ${name}`} onClose={onClose}
+    onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
+    <button type="button" aria-label="关闭图片预览" onClick={close}><X size={20} /></button>
+    <img src={url} alt={name} />
+    <span>{name}</span>
+  </dialog>;
 }

@@ -38,7 +38,15 @@ pub fn normalize(row: RawMessageRow, batch_id: Uuid) -> Result<MessageV1, ParseE
     }
 
     let sent_at = timestamp(row.sent_at_unix_ms)?;
-    let message_type = classify(&row.raw_type, &row.payload);
+    let (message_type, body_text) = if row.raw_type.trim() == "4"
+        && let Some(body) = forwarded_chat_body(&row.payload)
+    {
+        (MessageType::Text, Some(body))
+    } else {
+        let kind = classify(&row.raw_type, &row.payload);
+        let body = extract_text(&kind, &row.payload);
+        (kind, body)
+    };
     let direction = match row.outgoing {
         Some(true) => MessageDirection::Outgoing,
         Some(false) => MessageDirection::Incoming,
@@ -46,7 +54,6 @@ pub fn normalize(row: RawMessageRow, batch_id: Uuid) -> Result<MessageV1, ParseE
         None => MessageDirection::Unknown,
     };
 
-    let body_text = extract_text(message_type.clone(), &row.payload);
     let quoted_message_id = row
         .payload
         .get("quote_id")
@@ -100,7 +107,8 @@ fn classify(raw_type: &str, payload: &Value) -> MessageType {
     let normalized = raw_type.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "0" | "1" | "2" | "text" => MessageType::Text,
-        "3" | "4" | "14" | "29" | "image" | "img" => MessageType::Image,
+        "3" | "14" | "29" | "image" | "img" => MessageType::Image,
+        "4" if payload["kind"] == "image" || media_locator(payload).is_some() => MessageType::Image,
         "16" | "34" | "voice" | "audio" => MessageType::Audio,
         "43" | "video" => MessageType::Video,
         "15" | "20" | "49:file" | "file" | "attachment" => MessageType::File,
@@ -119,7 +127,29 @@ fn classify(raw_type: &str, payload: &Value) -> MessageType {
     }
 }
 
-fn extract_text(message_type: MessageType, payload: &Value) -> Option<String> {
+fn forwarded_chat_body(payload: &Value) -> Option<String> {
+    let chat = payload.get("forwarded_chat")?;
+    let items = chat.get("items")?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut body = clean_readable_text(chat.get("title")?.as_str()?)?;
+    for item in items {
+        body.push('\n');
+        if let Some(sender) = item
+            .get("sender")
+            .and_then(Value::as_str)
+            .and_then(clean_readable_text)
+        {
+            body.push_str(&sender);
+            body.push('：');
+        }
+        body.push_str(&clean_readable_text(item.get("text")?.as_str()?)?);
+    }
+    Some(body)
+}
+
+fn extract_text(message_type: &MessageType, payload: &Value) -> Option<String> {
     let keys: &[&str] = match message_type {
         MessageType::Text | MessageType::Reply | MessageType::System | MessageType::Unsupported => {
             &["text", "content", "title", "description"]
@@ -155,6 +185,15 @@ fn clean_readable_text(value: &str) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_owned())
 }
 
+fn media_locator(payload: &Value) -> Option<&str> {
+    payload
+        .get("media_path")
+        .or_else(|| payload.get("file_path"))
+        .or_else(|| payload.get("local_path"))
+        .or_else(|| payload.get("path"))
+        .and_then(Value::as_str)
+}
+
 fn extract_media(payload: &Value, message_type: &MessageType) -> Vec<MediaRefV1> {
     if !matches!(
         message_type,
@@ -162,13 +201,7 @@ fn extract_media(payload: &Value, message_type: &MessageType) -> Vec<MediaRefV1>
     ) {
         return vec![];
     }
-    let Some(locator) = payload
-        .get("media_path")
-        .or_else(|| payload.get("file_path"))
-        .or_else(|| payload.get("local_path"))
-        .or_else(|| payload.get("path"))
-        .and_then(Value::as_str)
-    else {
+    let Some(locator) = media_locator(payload) else {
         return vec![];
     };
 

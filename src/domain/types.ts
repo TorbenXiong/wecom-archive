@@ -39,6 +39,17 @@ export interface MessageItem {
   rawType?: string;
   body?: string;
   richSegments?: Array<{ kind: "text" | "emoji"; text: string }>;
+  forwardedChat?: {
+    title: string;
+    mediaCount: number;
+    items: Array<{
+      sender?: string | null;
+      sent_at_utc?: string | null;
+      text: string;
+      images: Map<number, NonNullable<MessageItem["attachment"]>>;
+      files: Map<number, NonNullable<MessageItem["attachment"]>>;
+    }>;
+  };
   quote?: {
     id: string;
     sender: string;

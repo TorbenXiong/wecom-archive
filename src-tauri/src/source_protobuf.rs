@@ -1,13 +1,18 @@
 pub(super) fn decode_wecom_body(raw: &[u8]) -> Option<String> {
-    if let Some(segments) = decode_wecom_rich_segments(raw) {
-        let text = segments
-            .iter()
-            .filter_map(|segment| segment.get("text").and_then(serde_json::Value::as_str))
-            .collect::<String>();
+    if let Some(text) = decode_wecom_rich_text(raw) {
         return clean_message_text(&text);
     }
     let values = decode_wecom_values(raw);
     (!values.is_empty()).then(|| values.join("\n"))
+}
+
+pub(super) fn decode_wecom_rich_text(raw: &[u8]) -> Option<String> {
+    Some(
+        decode_wecom_rich_segments(raw)?
+            .iter()
+            .filter_map(|segment| segment.get("text").and_then(serde_json::Value::as_str))
+            .collect(),
+    )
 }
 
 pub(super) fn decode_wecom_rich_segments(raw: &[u8]) -> Option<Vec<serde_json::Value>> {
@@ -29,10 +34,12 @@ pub(super) fn decode_wecom_rich_segments(raw: &[u8]) -> Option<Vec<serde_json::V
             }
         }
         let fields = protobuf_fields(content?)?;
+        // Labelled fragments store an internal numeric ID in 1 and the display text in 2.
+        let text_field = if matches!(kind, 5 | 10) { 2 } else { 1 };
         let value = fields
             .iter()
             .find_map(|(field, value)| match (field, value) {
-                (1, ProtobufValue::Bytes(value)) => Some(*value),
+                (tag, ProtobufValue::Bytes(value)) if *tag == text_field => Some(*value),
                 _ => None,
             })?;
         let text = std::str::from_utf8(value).ok()?;

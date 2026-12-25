@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Download, ExternalLink, FileText, Megaphone, MoreVertical, SlidersHorizontal, Upload } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Download, ExternalLink, FileText, Megaphone, MessagesSquare, MoreVertical, SlidersHorizontal, Upload, X } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { ConversationSummary, MessageItem, ParticipantItem } from "../domain/types";
@@ -226,7 +226,7 @@ function MessageRow({ token, message, highlighted, onShowParticipant, onLocateQu
       </div>
     </article>;
   }
-  if (message.direction === "system") {
+  if (message.direction === "system" && !message.forwardedChat) {
     const announcement = message.rawType === "group_announcement" || message.body?.includes("公告");
     return <article className={highlighted ? "message-row system-message-row highlighted" : "message-row system-message-row"} data-message-id={message.id}>
       <div className="message-content">
@@ -247,7 +247,9 @@ function MessageRow({ token, message, highlighted, onShowParticipant, onLocateQu
     <article className={highlighted ? "message-row highlighted" : "message-row"} data-message-id={message.id}>
       <div className="message-content">
         <div className="message-meta"><button className="sender-name" type="button" onClick={onShowParticipant}>{message.senderName}</button><time className="message-time">{formatFullTimestamp(message.sentAt)}</time></div>
-        {attachmentOnly
+        {message.forwardedChat
+          ? <ForwardedChat token={token} messageId={message.id} chat={message.forwardedChat} />
+          : attachmentOnly
           ? <div className="message-attachment-only">{attachment}</div>
           : <div className={message.attachment?.kind === "audio" ? "message-bubble voice-message" : "message-bubble"}>
             {message.quote && <button className="quote-block" type="button" onClick={() => onLocateQuote(message.quote!.id)} title="定位到原消息"><span><strong>{message.quote.sender}</strong>{message.quote.time && <> · {message.quote.time}</>}</span><p>{message.quote.body}</p></button>}
@@ -257,6 +259,62 @@ function MessageRow({ token, message, highlighted, onShowParticipant, onLocateQu
       </div>
     </article>
   );
+}
+
+type ForwardedChatData = NonNullable<MessageItem["forwardedChat"]>;
+
+function ForwardedChat({ token, messageId, chat }: { token: string; messageId: string; chat: ForwardedChatData }) {
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  return <>
+    <button className="message-bubble forwarded-card" type="button" aria-haspopup="dialog"
+      aria-label={`查看合并转发 ${chat.title}，共 ${chat.items.length} 条`}
+      onClick={() => { setOpen(true); dialog.current?.showModal(); }}>
+      <strong>{chat.title}</strong>
+      {chat.items.slice(0, 3).map((item, index) =>
+        <span className="forwarded-preview" key={index}>{item.sender && `${item.sender}：`}{item.text}</span>
+      )}
+      <span className="forwarded-count"><MessagesSquare size={14} />合并转发 · {chat.items.length} 条<ChevronRight size={15} /></span>
+    </button>
+    <dialog className="forwarded-dialog" ref={dialog} aria-label={chat.title}
+      onClose={(event) => { if (event.target === event.currentTarget) setOpen(false); }}
+      onClick={(event) => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+      <header>
+        <h2>{chat.title}</h2>
+        <button className="icon-button" type="button" aria-label="关闭聊天记录" onClick={() => dialog.current?.close()}><X size={18} /></button>
+      </header>
+      {open && <ol>{chat.items.map((item, index) => <li key={index}>
+        {(item.sender || item.sent_at_utc) && <div className="message-meta">
+          <strong>{item.sender}</strong>
+          {item.sent_at_utc && <time className="message-time">{formatFullTimestamp(item.sent_at_utc)}</time>}
+        </div>}
+        <ForwardedBody token={token} messageId={messageId} item={item} />
+      </li>)}</ol>}
+    </dialog>
+  </>;
+}
+
+function ForwardedBody({ token, messageId, item }: { token: string; messageId: string; item: ForwardedChatData["items"][number] }) {
+  if (!item.images.size && !item.files.size) return <RichMessageText body={item.text} />;
+  const lines = item.text.split("\n");
+  const nodes: ReactNode[] = [];
+  let start = 0;
+  lines.forEach((line, index) => {
+    const file = item.files.get(index);
+    const media = file ?? item.images.get(index);
+    const marker = file ? `[文件] ${file.name}` : "[图片]";
+    if (!media || !line.endsWith(marker)) return;
+    // A nested chat can prefix an attachment with its author's name.
+    const text = lines.slice(start, index);
+    if (line !== marker) text.push(line.slice(0, -marker.length));
+    if (text.length) nodes.push(<RichMessageText key={index} body={text.join("\n")} />);
+    const key = JSON.stringify([token, index, media.contentHash, media.name]);
+    if (media.kind === "image") nodes.push(<ImageAttachment key={key} token={token} attachment={media} />);
+    if (file) nodes.push(<Attachment key={`file-${key}`} token={token} messageId={messageId} attachment={{ ...file, kind: "document" }} />);
+    start = index + 1;
+  });
+  if (start < lines.length) nodes.push(<RichMessageText key={lines.length} body={lines.slice(start).join("\n")} />);
+  return <div className="forwarded-body">{nodes}</div>;
 }
 
 const knownWeComEmoji: Record<string, string> = {

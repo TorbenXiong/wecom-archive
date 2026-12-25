@@ -133,6 +133,14 @@ pub struct MessageV1 {
 }
 
 impl MessageV1 {
+    pub fn is_forwarded_chat(&self) -> bool {
+        self.message_type == MessageType::Text
+            && self.raw_type.trim() == "4"
+            && self.raw_payload["forwarded_chat"]["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.schema_version != MESSAGE_SCHEMA_VERSION {
             return Err(DomainError::UnsupportedSchema(self.schema_version.clone()));

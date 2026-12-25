@@ -133,10 +133,11 @@ pub(super) fn merge_message(
         })
         .optional()?;
     let mut merged = std::borrow::Cow::Borrowed(message);
-    if message.media.iter().any(|media| {
+    if (message.media.iter().any(|media| {
         (media.integrity == MediaIntegrity::Missing && media.content_hash.is_none())
             || media.manual_supplement.is_some()
-    }) && let Some((_, payload)) = &existing
+    }) || (message.is_forwarded_chat() && !message.media.is_empty()))
+        && let Some((_, payload)) = &existing
         && let Ok(previous) = serde_json::from_str::<MessageV1>(payload)
     {
         retain_collected_media(merged.to_mut(), &previous);
@@ -267,7 +268,8 @@ pub(super) fn merge_message(
             execute_cached(
                 transaction,
                 "UPDATE messages SET body_text = ?2, lifecycle = ?3, last_batch_id = ?4,
-                    content_sha256 = ?5, payload_json = ?6
+                    content_sha256 = ?5, payload_json = ?6, message_type = ?7,
+                    raw_type = ?8, parser_version = ?9
                  WHERE stable_message_id = ?1",
                 params![
                     message.stable_message_id,
@@ -276,6 +278,9 @@ pub(super) fn merge_message(
                     message.collection_batch_id.to_string(),
                     content_hash,
                     payload_json,
+                    enum_text(&message.message_type)?,
+                    message.raw_type,
+                    message.parser_version,
                 ],
             )?;
             crate::derived::insert_fts(transaction, message)?;
@@ -346,12 +351,7 @@ fn retain_collected_media(incoming: &mut MessageV1, previous: &MessageV1) {
     // already archived for the same unchanged media message. Changed media
     // identity must still replace the old projection. A new voice transcription
     // does not change bytes identified by the same source content digest.
-    if !matches!(
-        incoming.message_type,
-        archive_domain::MessageType::Image
-            | archive_domain::MessageType::File
-            | archive_domain::MessageType::Audio
-    ) || incoming.message_type != previous.message_type
+    if incoming.message_type != previous.message_type
         || incoming.raw_type != previous.raw_type
         || incoming.source_kind != previous.source_kind
         || incoming.source_instance_id != previous.source_instance_id
@@ -359,14 +359,25 @@ fn retain_collected_media(incoming: &mut MessageV1, previous: &MessageV1) {
         || incoming.conversation_id != previous.conversation_id
         || incoming.sender_id != previous.sender_id
         || incoming.sent_at != previous.sent_at
-        || (incoming.body_text != previous.body_text
-            && !(incoming.message_type == archive_domain::MessageType::Audio
-                && incoming
-                    .raw_payload
-                    .get("media_md5")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some()))
         || incoming.lifecycle != previous.lifecycle
+    {
+        return;
+    }
+    if incoming.is_forwarded_chat() && previous.is_forwarded_chat() {
+        retain_forwarded_files(incoming, previous);
+        retain_forwarded_images(incoming, previous);
+        return;
+    }
+    if !matches!(
+        incoming.message_type,
+        MessageType::Image | MessageType::File | MessageType::Audio
+    ) || (incoming.body_text != previous.body_text
+        && !(incoming.message_type == archive_domain::MessageType::Audio
+            && incoming
+                .raw_payload
+                .get("media_md5")
+                .and_then(serde_json::Value::as_str)
+                .is_some()))
         || incoming.media.len() != previous.media.len()
         || [
             "media_path",
@@ -398,6 +409,121 @@ fn retain_collected_media(incoming: &mut MessageV1, previous: &MessageV1) {
             *media = old.clone();
         }
     }
+}
+
+fn retain_forwarded_files(incoming: &mut MessageV1, previous: &MessageV1) {
+    let old = &previous.raw_payload["forwarded_chat"];
+    let new = &incoming.raw_payload["forwarded_chat"];
+    let (Some(old_files), Some(new_files)) = (
+        old["file_sources"].as_array(),
+        new["file_sources"].as_array(),
+    ) else {
+        return;
+    };
+    let offset = |chat: &serde_json::Value| chat["image_sources"].as_array().map_or(0, Vec::len);
+    let mut stored = std::collections::BTreeMap::new();
+    for (source, media) in old_files
+        .iter()
+        .zip(previous.media.iter().skip(offset(old)))
+    {
+        if media.integrity == MediaIntegrity::Verified
+            && media.content_hash.is_some()
+            && let Some(id) = content_identity(&source["original"])
+            && media.size_bytes == Some(id.1)
+            && let Some(name) = source["name"].as_str()
+            && media.original_name.as_deref() == Some(name)
+        {
+            stored.insert((id, name), media);
+        }
+    }
+    for (source, media) in new_files
+        .iter()
+        .zip(incoming.media.iter_mut().skip(offset(new)))
+    {
+        if media.integrity == MediaIntegrity::Missing
+            && media.content_hash.is_none()
+            && let Some(id) = content_identity(&source["original"])
+            && let Some(name) = source["name"].as_str()
+            && media.original_name.as_deref() == Some(name)
+            && let Some(&old) = stored.get(&(id, name))
+        {
+            *media = old.clone();
+        }
+    }
+}
+
+fn retain_forwarded_images(incoming: &mut MessageV1, previous: &MessageV1) {
+    let (Some(old), Some(new)) = (
+        previous.raw_payload["forwarded_chat"]["image_sources"].as_array(),
+        incoming
+            .raw_payload
+            .get_mut("forwarded_chat")
+            .and_then(|chat| chat.get_mut("image_sources"))
+            .and_then(serde_json::Value::as_array_mut),
+    ) else {
+        return;
+    };
+    // Repeated originals can carry different thumbnails, or none at all.
+    // Retain only the variant actually identified by the new entry.
+    let mut originals = std::collections::BTreeMap::new();
+    let mut thumbnails = std::collections::BTreeMap::new();
+    let mut previews = std::collections::BTreeMap::new();
+    for (source, media) in old.iter().zip(&previous.media) {
+        if media.integrity != MediaIntegrity::Verified || media.content_hash.is_none() {
+            continue;
+        }
+        let original = content_identity(&source["original"]);
+        let thumbnail = content_identity(&source["thumbnail"]);
+        if source["linked_preview"] == true {
+            if let Some(key) = original
+                && media.size_bytes.is_some_and(|size| size < key.1)
+            {
+                previews.insert(key, media);
+            }
+        } else if let Some(key) = original
+            && media.size_bytes == Some(key.1)
+            && thumbnail.is_none_or(|thumb| thumb.1 != key.1)
+        {
+            originals.insert(key, media);
+        } else if let Some(key) = thumbnail
+            && media.size_bytes == Some(key.1)
+        {
+            thumbnails.insert((original, key), media);
+        }
+    }
+    for (source, media) in new.iter_mut().zip(&mut incoming.media) {
+        let original = content_identity(&source["original"]);
+        let missing = media.integrity == MediaIntegrity::Missing && media.content_hash.is_none();
+        let linked = source["linked_preview"] == true;
+        let retained = original
+            .and_then(|id| originals.get(&id))
+            .filter(|old| missing || media.size_bytes != old.size_bytes)
+            .or_else(|| {
+                if !missing && !linked {
+                    return None;
+                }
+                let thumb = content_identity(&source["thumbnail"])?;
+                thumbnails.get(&(original, thumb))
+            });
+        if let Some(&old) = retained {
+            *media = old.clone();
+            if let Some(object) = source.as_object_mut() {
+                object.remove("linked_preview");
+            }
+        } else if missing
+            && source["allow_linked_preview"] == true
+            && let Some(&old) = original.and_then(|id| previews.get(&id))
+        {
+            *media = old.clone();
+            source["linked_preview"] = true.into();
+        }
+    }
+}
+
+fn content_identity(variant: &serde_json::Value) -> Option<([u8; 32], u64)> {
+    let fingerprint = serde_json::from_value(variant.get("fingerprint")?.clone()).ok()?;
+    let size = variant["size"].as_u64()?;
+    (size > 0).then_some((fingerprint, size))
 }
 
 fn canonical_message_hash(message: &MessageV1) -> Result<String, serde_json::Error> {

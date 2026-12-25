@@ -7,9 +7,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod forwarded;
+pub(super) use forwarded::resolve_linked_previews;
+
 pub(super) struct MediaResolver {
     pub(super) roots: Vec<PathBuf>,
     index_roots: Vec<PathBuf>,
+    forwarded_roots: Vec<PathBuf>,
+    files_by_size: OnceLock<BTreeMap<u64, Vec<PathBuf>>>,
+    images_by_size: OnceLock<BTreeMap<u64, Vec<PathBuf>>>,
     pub(super) files_by_key: OnceLock<BTreeMap<String, Vec<PathBuf>>>,
     pub(super) voice_roots: Vec<PathBuf>,
     pub(super) voice_files_by_md5: OnceLock<BTreeMap<String, Vec<PathBuf>>>,
@@ -71,7 +77,16 @@ impl MediaResolver {
         }
         Self {
             roots,
+            forwarded_roots: candidate
+                .media_roots
+                .iter()
+                .filter(|_| options.include_images || options.include_files)
+                .filter_map(|path| source_windows::image::media_root(path))
+                .filter(|path| index_roots.contains(path))
+                .collect(),
             index_roots,
+            files_by_size: OnceLock::new(),
+            images_by_size: OnceLock::new(),
             files_by_key: OnceLock::new(),
             voice_roots: voice_roots.into_iter().collect(),
             voice_files_by_md5: OnceLock::new(),
@@ -269,12 +284,23 @@ pub(super) fn local_media_paths_from_extras(
     if !is_media_message_type(raw_type) {
         return Vec::new();
     }
+    let mut paths = cache_paths(content, extras);
+    paths.sort_by_key(|(secondary, _)| *secondary);
+    let mut seen = std::collections::BTreeSet::new();
+    paths
+        .into_iter()
+        .map(|(_, path)| path)
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+fn cache_paths(content: &[u8], extras: &[&[u8]]) -> Vec<(bool, PathBuf)> {
     let primary_resource = protobuf_fields(content)
         .unwrap_or_default()
         .into_iter()
         .find_map(|(field, value)| {
             if let (1, ProtobufValue::Bytes(bytes)) = (field, value) {
-                Some(bytes)
+                (!bytes.is_empty()).then_some(bytes)
             } else {
                 None
             }
@@ -290,6 +316,7 @@ pub(super) fn local_media_paths_from_extras(
             let mut previous = None;
             for (field, value) in protobuf_fields(cache).unwrap_or_default() {
                 let (1, ProtobufValue::Bytes(bytes)) = (field, value) else {
+                    previous = None;
                     continue;
                 };
                 if let Ok(text) = std::str::from_utf8(bytes) {
@@ -313,20 +340,13 @@ pub(super) fn local_media_paths_from_extras(
             }
         }
     }
-    paths.sort_by_key(|(secondary, _)| *secondary);
-    let mut seen = std::collections::BTreeSet::new();
     paths
-        .into_iter()
-        .map(|(_, path)| path)
-        .filter(|path| seen.insert(path.clone()))
-        .collect()
 }
 
 pub(super) fn is_media_message_type(raw_type: &str) -> bool {
     matches!(
         raw_type.trim().to_ascii_lowercase().as_str(),
-        "3" | "4"
-            | "14"
+        "3" | "14"
             | "29"
             | "image"
             | "img"
@@ -467,6 +487,9 @@ pub(super) fn resolve_media_metadata_with_local_paths(
     media_sink: Option<&wecom_archive_server::LocalCollectionMediaSink>,
     local_paths: &[PathBuf],
 ) -> Result<Vec<archive_domain::MediaBlobV1>, CommandError> {
+    if message.is_forwarded_chat() {
+        return forwarded::collect(resolver, message, options, media_sink);
+    }
     let mut blobs = Vec::new();
     if message.media.is_empty()
         || (!options.include_files && !options.include_images)

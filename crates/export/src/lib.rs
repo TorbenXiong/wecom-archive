@@ -787,6 +787,9 @@ fn display_message_type(message: &MessageV1, pretty: bool) -> Result<String, Exp
     if !pretty {
         return enum_text(&message.message_type);
     }
+    if message.is_forwarded_chat() {
+        return Ok("合并转发".into());
+    }
     use archive_domain::MessageType;
     Ok(match message.message_type {
         MessageType::Text => "文本",

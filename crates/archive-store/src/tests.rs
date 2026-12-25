@@ -1204,6 +1204,218 @@ fn migrates_version_one_media_schema() {
 }
 
 #[test]
+fn recollection_replaces_image_with_searchable_forwarded_chat() {
+    let directory = tempdir().unwrap();
+    let mut store = ArchiveStore::open(&directory.path().join("archive.db")).unwrap();
+    let mut legacy = batch("");
+    let message = &mut legacy.messages[0];
+    message.raw_type = "4".into();
+    message.message_type = MessageType::Image;
+    message.body_text = None;
+    message.media = vec![MediaRefV1 {
+        content_hash: None,
+        integrity: MediaIntegrity::Missing,
+        source_locator: "unavailable".into(),
+        missing_reason: Some("not_resolved".into()),
+        ..shared_media("legacy")
+    }];
+    store.ingest_batch(&legacy).unwrap();
+    assert_eq!(store.archive_health().unwrap().missing_media, 1);
+
+    let mut fixed = batch("聊天记录\n甲：合成转发正文");
+    fixed.messages[0].raw_type = "4".into();
+    fixed.messages[0].raw_payload = json!({"forwarded_chat":{
+        "title":"聊天记录","items":[{"sender":"甲","text":"合成转发正文"}]
+    }});
+    assert_eq!(store.ingest_batch(&fixed).unwrap().revised, 1);
+    assert_eq!(store.archive_health().unwrap().missing_media, 0);
+    assert_eq!(store.list_conversations(10, 0).unwrap()[0].media_count, 0);
+    assert_eq!(
+        store
+            .query_messages(&MessageQuery {
+                text: Some("转发正文".into()),
+                message_type: Some(MessageType::Text),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap(),
+        fixed.messages
+    );
+    assert_eq!(
+        store
+            .count_messages(&MessageQuery {
+                message_type: Some(MessageType::Image),
+                ..Default::default()
+            })
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn forwarded_recollection_keeps_originals_by_identity_across_reordering() {
+    let directory = tempdir().unwrap();
+    let mut store = ArchiveStore::open(&directory.path().join("archive.db")).unwrap();
+    let card = |ids: &[&str], media: Vec<MediaRefV1>| {
+        let mut batch = batch("聊天记录\n甲：[图片]\n乙：[图片]");
+        let message = &mut batch.messages[0];
+        message.raw_type = "4".into();
+        message.raw_payload = json!({"forwarded_chat":{
+            "title":"聊天记录","items":[
+                {"sender":"甲","text":"[图片]","images":[{"line":0,"media_ordinal":0}]},
+                {"sender":"乙","text":"[图片]","images":[{"line":0,"media_ordinal":1}]}
+            ],
+            "image_sources":ids.iter().map(|id| json!({
+                "original":{"fingerprint":vec![id.as_bytes()[0];32],"size":100},
+                "thumbnail":{"fingerprint":vec![100u8;32],"size":20}
+            })).collect::<Vec<_>>()
+        }});
+        message.media = media;
+        batch
+    };
+    let verified = |hash, size| MediaRefV1 {
+        mime_type: Some("image/png".into()),
+        size_bytes: Some(size),
+        ..shared_media(hash)
+    };
+    let missing = MediaRefV1 {
+        content_hash: None,
+        original_name: None,
+        size_bytes: None,
+        integrity: MediaIntegrity::Missing,
+        missing_reason: Some("metadata_only".into()),
+        source_locator: "unavailable".into(),
+        ..shared_media("unused")
+    };
+    let first = verified("first", 100);
+    let second = verified("second", 100);
+    let thumbnail = verified("thumbnail", 20);
+    let read = |store: &ArchiveStore| store.get_message("stable-one").unwrap().unwrap().media;
+    store
+        .ingest_batch(&card(&["a", "b"], vec![first.clone(), thumbnail.clone()]))
+        .unwrap();
+    store
+        .ingest_batch(&card(&["a", "b"], vec![missing.clone(), second.clone()]))
+        .unwrap();
+    assert_eq!(read(&store), [first.clone(), second.clone()]);
+    store
+        .ingest_batch(&card(&["b", "a"], vec![thumbnail, missing.clone()]))
+        .unwrap();
+    assert_eq!(read(&store), [second, first.clone()]);
+    store
+        .ingest_batch(&card(&["a", "c"], vec![missing.clone(), missing.clone()]))
+        .unwrap();
+    assert_eq!(read(&store), [first, missing.clone()]);
+    assert_eq!(store.archive_health().unwrap().missing_media, 1);
+    let thumbnail = verified("only-second", 20);
+    let repeated = |second| {
+        let mut batch = card(&["e", "e"], vec![missing.clone(), second]);
+        batch.messages[0].raw_payload["forwarded_chat"]["image_sources"][0]["thumbnail"] =
+            json!(null);
+        batch
+    };
+    store.ingest_batch(&repeated(thumbnail.clone())).unwrap();
+    store.ingest_batch(&repeated(missing.clone())).unwrap();
+    assert_eq!(read(&store), [missing, thumbnail]);
+}
+
+#[test]
+fn forwarded_recollection_preserves_files_and_upgrades_linked_previews() {
+    let directory = tempdir().unwrap();
+    let mut store = ArchiveStore::open(&directory.path().join("archive.db")).unwrap();
+    let missing = MediaRefV1 {
+        content_hash: None,
+        original_name: None,
+        size_bytes: None,
+        source_locator: "unavailable".into(),
+        integrity: MediaIntegrity::Missing,
+        missing_reason: Some("metadata_only".into()),
+        ..shared_media("unused")
+    };
+    let card = |image: Option<(&str, u64)>, files: &[(&str, u8, bool)]| {
+        let mut batch = batch("聊天记录");
+        let message = &mut batch.messages[0];
+        message.raw_type = "4".into();
+        let mut chat = json!({"title":"聊天记录","items":[{"text":"合并转发"}],"file_sources":[]});
+        if let Some((kind, size)) = image {
+            let mut source = json!({"allow_linked_preview":true,
+                "original":{"fingerprint":vec![1u8;32],"size":100},
+                "thumbnail":{"fingerprint":vec![2u8;32],"size":20}});
+            if kind == "preview" {
+                source["linked_preview"] = true.into();
+            }
+            chat["image_sources"] = json!([source]);
+            message.media.push(if size == 0 {
+                missing.clone()
+            } else {
+                MediaRefV1 {
+                    size_bytes: Some(size),
+                    mime_type: Some("image/jpeg".into()),
+                    ..shared_media(kind)
+                }
+            });
+        }
+        for &(name, id, available) in files {
+            chat["file_sources"].as_array_mut().unwrap().push(json!({
+                "name":name,"original":{"fingerprint":vec![id;32],"size":1}
+            }));
+            let mut media = if available {
+                shared_media(name)
+            } else {
+                missing.clone()
+            };
+            media.original_name = Some(name.into());
+            message.media.push(media);
+        }
+        message.raw_payload = json!({"forwarded_chat":chat});
+        batch
+    };
+    let mut ingest = |image, files: &[(&str, u8, bool)]| {
+        store.ingest_batch(&card(image, files)).unwrap();
+        store.get_message("stable-one").unwrap().unwrap()
+    };
+    let verified = [("a.txt", 3, true), ("b.txt", 4, true)];
+    let reordered = [("b.txt", 4, false), ("a.txt", 3, false)];
+    let first = ingest(None, &verified);
+    let read = ingest(Some(("preview", 10)), &reordered);
+    assert_eq!(read.media[1], first.media[1]);
+    assert_eq!(read.media[2], first.media[0]);
+    let read = ingest(Some(("missing", 0)), &reordered);
+    assert_eq!(read.media[0].content_hash.as_deref(), Some("preview"));
+    assert_eq!(
+        read.raw_payload["forwarded_chat"]["image_sources"][0]["linked_preview"],
+        true
+    );
+    ingest(Some(("thumbnail", 20)), &reordered);
+    let read = ingest(Some(("preview", 10)), &reordered);
+    assert_eq!(read.media[0].content_hash.as_deref(), Some("thumbnail"));
+    assert!(
+        read.raw_payload["forwarded_chat"]["image_sources"][0]
+            .get("linked_preview")
+            .is_none()
+    );
+    ingest(Some(("original", 100)), &reordered);
+    let read = ingest(Some(("preview", 10)), &reordered);
+    assert_eq!(read.media[0].content_hash.as_deref(), Some("original"));
+    assert!(
+        read.raw_payload["forwarded_chat"]["image_sources"][0]
+            .get("linked_preview")
+            .is_none()
+    );
+    let read = ingest(
+        None,
+        &[
+            ("c.txt", 4, false),
+            ("a.txt", 5, false),
+            ("b.txt", 4, false),
+        ],
+    );
+    assert_eq!(read.media[0].integrity, MediaIntegrity::Missing);
+    assert_eq!(read.media[1].integrity, MediaIntegrity::Missing);
+    assert_eq!(read.media[2], first.media[1]);
+}
+
+#[test]
 fn recollection_retains_verified_images_but_replaces_changed_media_identity() {
     let directory = tempdir().unwrap();
     let mut store = ArchiveStore::open(&directory.path().join("archive.db")).unwrap();

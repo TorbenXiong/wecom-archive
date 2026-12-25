@@ -19,7 +19,6 @@ use axum::http::header;
 use axum::response::Response;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,7 +130,8 @@ pub(crate) async fn supplement_media(
             .map_err(|_| ApiError::store())?
             .len();
         let mime = if message.message_type == MessageType::Image {
-            image_mime(&file.0, size)
+            std::fs::File::open(&file.0)
+                .and_then(|mut input| source_windows::image::image_mime(&mut input, size))
                 .map_err(|_| ApiError::store())?
                 .ok_or_else(ApiError::invalid_supplement_image)?
         } else {
@@ -221,58 +221,6 @@ fn source_md5(message: &MessageV1, path: &Path) -> Option<String> {
 #[cfg(not(windows))]
 fn source_md5(_: &MessageV1, _: &Path) -> Option<String> {
     None
-}
-
-fn image_mime(path: &Path, size: u64) -> std::io::Result<Option<&'static str>> {
-    let mut file = std::fs::File::open(path)?;
-    let mut header = [0_u8; 32];
-    let used = size.min(header.len() as u64) as usize;
-    file.read_exact(&mut header[..used])?;
-    let mime = if size >= 57
-        && header.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
-        && header[16..20] != [0; 4]
-        && header[20..24] != [0; 4]
-        && file_ends_with(&mut file, b"\0\0\0\0IEND\xaeB`\x82")?
-    {
-        Some("image/png")
-    } else if size >= 16
-        && header.starts_with(&[0xff, 0xd8, 0xff])
-        && file_ends_with(&mut file, &[0xff, 0xd9])?
-    {
-        Some("image/jpeg")
-    } else if size >= 14
-        && (header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a"))
-        && header[6..8] != [0; 2]
-        && header[8..10] != [0; 2]
-        && file_ends_with(&mut file, &[0x3b])?
-    {
-        Some("image/gif")
-    } else if size >= 20
-        && header.starts_with(b"RIFF")
-        && &header[8..12] == b"WEBP"
-        && matches!(&header[12..16], b"VP8 " | b"VP8L" | b"VP8X")
-        && u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap())) + 8 == size
-    {
-        let chunk_size = u64::from(u32::from_le_bytes(header[16..20].try_into().unwrap()));
-        (chunk_size > 0 && 20 + chunk_size + chunk_size % 2 <= size).then_some("image/webp")
-    } else if size >= 26 && header.starts_with(b"BM") {
-        let declared = u64::from(u32::from_le_bytes(header[2..6].try_into().unwrap()));
-        let pixels = u64::from(u32::from_le_bytes(header[10..14].try_into().unwrap()));
-        let dib_size = u64::from(u32::from_le_bytes(header[14..18].try_into().unwrap()));
-        (declared == size && dib_size >= 12 && pixels >= 14 + dib_size && pixels < size)
-            .then_some("image/bmp")
-    } else {
-        None
-    };
-    Ok(mime)
-}
-
-fn file_ends_with(file: &mut std::fs::File, suffix: &[u8]) -> std::io::Result<bool> {
-    let mut tail = [0_u8; 12];
-    let tail = &mut tail[..suffix.len()];
-    file.seek(SeekFrom::End(-(tail.len() as i64)))?;
-    file.read_exact(tail)?;
-    Ok(tail == suffix)
 }
 
 pub(crate) async fn open_media(

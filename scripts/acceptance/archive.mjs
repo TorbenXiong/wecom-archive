@@ -121,6 +121,76 @@ async function imageCases(c, main, auth, check) {
   await c.wait("!!document.querySelector('[data-message-id=\"acceptance-update-09\"]')");
 }
 
+async function forwardedChatCases(c, check) {
+  // Modal dismissal in WebView2 depends on a real user activation per layer.
+  const click = async (selector) => {
+    const point = await c.evaluate(`(() => {
+      const element = ${selector};
+      element.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      const rect = element.getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await c.send("Input.dispatchMouseEvent", { ...point, type, button: "left", clickCount: 1 });
+    }
+  };
+  await c.evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true,altKey:true}))");
+  await c.wait("!!document.querySelector('.global-search-overlay')");
+  await c.evaluate("document.querySelector('.global-search-reset').click(); window.__acceptance.set(document.querySelector('[aria-label=\"全局搜索聊天记录\"]'),'转发末条')");
+  await c.wait("document.querySelectorAll('.global-search-item').length === 1 && document.querySelector('.global-search-snippet').textContent.includes('转发末条')");
+  await c.evaluate("document.querySelector('.global-search-item').click()");
+  const card = `document.querySelector('[data-message-id="acceptance-00017"]')`;
+  await c.wait(`${card}?.classList.contains('highlighted') && !document.querySelector('.global-search-overlay')`);
+  check("forwarded-chat-search-position");
+  check("forwarded-chat-preview", await c.evaluate(`(() => {
+    const row = ${card};
+    return row.querySelectorAll('.forwarded-preview').length === 3
+      && !row.querySelector('.image-preview') && !row.textContent.includes('转发末条')
+      && row.querySelector('.forwarded-card').textContent.includes('甲和乙的聊天记录');
+  })()`));
+  await click(`${card}.querySelector('.forwarded-card')`);
+  await c.wait("document.querySelectorAll('.forwarded-dialog[open] li').length === 5");
+  check("forwarded-chat-detail", await c.evaluate(`(() => {
+    const dialog = document.querySelector('.forwarded-dialog[open]');
+    const items = [...dialog.querySelectorAll('li')].map(row => row.textContent);
+    return items[0] === items[2] && items[1].includes('[图片]') && !!dialog.querySelector("time")?.textContent
+      && items[3].includes('转发末条 <script>示例</script>') && !dialog.querySelector('script, .supplementable');
+  })()`));
+  const body = "document.querySelector('.forwarded-dialog[open] .forwarded-body')";
+  await c.wait(`${body}?.querySelectorAll('.image-preview img').length === 2 && [...${body}.querySelectorAll('img')].every(img => img.naturalWidth)`);
+  check("forwarded-chat-mixed-images", await c.evaluate(`(() => {
+    const parts = [...${body}.children];
+    return parts.length === 4 && parts[0].textContent.endsWith('[图片]\\n丙：')
+      && parts[1].matches('.image-preview') && parts[2].matches('.image-preview') && parts[2].textContent.includes('预览图')
+      && parts[3].textContent === '图后文字' && !document.querySelector('.forwarded-dialog[open] li:nth-child(2) img');
+  })()`));
+  check("forwarded-chat-image-fit", await c.evaluate(`[...${body}.querySelectorAll('.image-preview')].every(button =>
+    button.scrollHeight <= button.clientHeight && button.lastElementChild.getBoundingClientRect().bottom <= button.getBoundingClientRect().bottom)`));
+  const requests = await c.evaluate("window.__acceptance.mediaRequests.length");
+  await click(`${body}.querySelector('.image-preview')`);
+  await c.wait("!!document.querySelector('.media-preview-dialog[open] img')?.naturalWidth");
+  check("forwarded-chat-image-preview", await c.evaluate(`document.querySelector('.media-preview-dialog').matches(':modal')
+    && document.querySelector('.media-preview-dialog img').src === ${body}.querySelector('img').src
+    && window.__acceptance.mediaRequests.length === ${requests}`));
+  for (const type of ["keyDown", "keyUp"]) {
+    await c.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  }
+  await c.wait("!document.querySelector('.media-preview-dialog')");
+  check("forwarded-chat-escape-keeps-detail", await c.evaluate(`!!${body} && document.activeElement === ${body}.querySelector('.image-preview')`));
+  const files = "document.querySelector('.forwarded-dialog[open] li:last-child .forwarded-body')";
+  await c.evaluate(`${files}.scrollIntoView({block:'end', behavior:'instant'})`);
+  await c.wait(`!!${files}.querySelector('.image-preview img')?.naturalWidth`);
+  check("forwarded-chat-files", await c.evaluate(`(() => {
+    const row = ${files};
+    return row.textContent.startsWith('丁：') && row.textContent.endsWith('[文件] 未缓存.pdf')
+      && row.querySelectorAll('.file-card:enabled').length === 2 && row.querySelectorAll('.attachment-save:enabled').length === 2
+      && row.querySelector('[aria-label="打开附件 fixture.txt"]') && !!row.querySelector('[aria-label="保存附件 fixture.png"]')
+      && row.querySelector('img').alt === 'fixture.png' && row.scrollWidth <= row.clientWidth;
+  })()`));
+  await c.evaluate("document.querySelector('.forwarded-dialog[open] header button').click()");
+  await c.wait("!document.querySelector('.forwarded-dialog[open], .forwarded-dialog img')");
+}
+
 async function locateSource(c) {
   await c.evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true,altKey:true}))");
   await c.wait("!!document.querySelector('.global-search-overlay')");
@@ -179,6 +249,7 @@ export async function archiveCases({ desktop, main, fresh, check }) {
     await c.evaluate("window.fetch = window.__acceptance.preDirectory");
     await searchCases(c, main, mainAuth, check);
     await imageCases(c, main, mainAuth, check);
+    await forwardedChatCases(c, check);
     await c.evaluate("window.__acceptance.click('导出')");
     await c.wait("!!document.querySelector('.export-dialog-card')");
     await c.evaluate(`(() => {
@@ -197,6 +268,13 @@ export async function archiveCases({ desktop, main, fresh, check }) {
     await c.wait("!document.querySelector('.export-dialog-card')");
     const file = exportPath(exported), bytes = await readFile(file), doc = JSON.parse(bytes);
     const messages = doc.batches.flatMap((batch) => batch.messages);
+    const forwarded = messages.find((m) => m.stable_message_id === "acceptance-00017");
+    check("forwarded-chat-json", forwarded?.raw_payload.forwarded_chat.items.length === 5
+      && forwarded.body_text.includes("转发末条") && forwarded.media.length === 5
+      && forwarded.raw_payload.forwarded_chat.items[4].files[1].media_ordinal === 4
+      && forwarded.media[3].original_name === "fixture.txt" && forwarded.media[4].mime_type === "image/png"
+      && forwarded.media[0].integrity === "missing" && forwarded.media[1].integrity === "verified"
+      && forwarded.raw_payload.forwarded_chat.items[3].images[1].media_ordinal === 2);
     check("complete-json-contract",
       doc.schema_version === "client-export.v1" && typeof doc.content_sha256 === "string" && doc.participants.length === 2 &&
       messages.length === 6209 && new Set(messages.map((m) => m.stable_message_id)).size === 6209 &&
@@ -234,6 +312,14 @@ export async function archiveCases({ desktop, main, fresh, check }) {
     const simple = await api("/api/v1/exports/start", { scope: "current_conversation", conversationId: "R:acceptance-000", format: "json", simplify: true, pretty: false });
     const simplified = JSON.parse(await readFile(exportPath(await task(simple.value.taskId)), "utf8"));
     const simpleMessages = simplified.conversations.flatMap((row) => row.messages);
+    check("forwarded-chat-readable-json", simpleMessages.some(m => m.content?.includes("转发末条") && m.message_type === "text"));
+    for (const format of ["csv", "html", "md"]) {
+      const start = await api("/api/v1/exports/start", { scope: "current_filter", conversationId: "R:acceptance-000",
+        text: "转发末条", messageType: "text", format, pretty: true, simplify: false, dataRedaction: false });
+      const content = await readFile(exportPath(await task(start.value.taskId)), "utf8");
+      check(`forwarded-chat-search-export-${format}`, content.includes("合并转发")
+        && content.includes("合成项目") && content.includes("转发末条") && (format === "csv" || !content.includes("<script>示例")));
+    }
     const idsOmitted = simpleMessages.every((m) => !m.stable_message_id && !m.raw_payload);
     check("simplified-reading-json",
       simpleMessages.length === 6009 && idsOmitted && !simplified.schema_version && !simplified.batches);

@@ -1,5 +1,6 @@
 pub mod atomic_file;
 pub mod enterprise_crypto;
+pub mod image;
 pub mod secrets;
 mod snapshot;
 pub mod storage;

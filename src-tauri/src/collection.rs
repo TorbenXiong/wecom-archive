@@ -13,7 +13,7 @@ use crate::source_keys::{
     resolve_collection_key,
 };
 use crate::source_media::{
-    MediaResolver, ensure_media_reference, local_media_paths_from_extras,
+    MediaResolver, ensure_media_reference, local_media_paths_from_extras, resolve_linked_previews,
     resolve_media_metadata_with_local_paths,
 };
 use crate::source_messages::readable_message_payload;
@@ -639,6 +639,19 @@ pub(super) fn read_snapshot_export_with_options(
                 &local_paths,
             )?);
             messages.push(message);
+        }
+        if media_options.include_images {
+            let images = format!(
+                "SELECT content, {extra_media_column}, {local_media_column}, {recalled_select}
+                 FROM message_table WHERE content_type = 14"
+            );
+            media_blobs.extend(resolve_linked_previews(
+                &connection,
+                &images,
+                &media_resolver,
+                &mut messages,
+                media_sink,
+            )?);
         }
     }
 

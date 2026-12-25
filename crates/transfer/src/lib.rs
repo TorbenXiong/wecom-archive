@@ -1522,7 +1522,7 @@ fn readable_view(export: &ClientExportV1) -> Result<ReadableExport, serde_json::
                 sender: sender_name,
                 direction,
                 sent_at: format_export_time(&message.sent_at),
-                message_type: readable_message_type(&message.message_type, &message.raw_type),
+                message_type: readable_message_type(message),
                 content: readable_message_content(message),
                 media,
             });
@@ -1610,8 +1610,11 @@ fn format_export_time(value: &DateTime<Utc>) -> String {
     value.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-fn readable_message_type(value: &archive_domain::MessageType, raw_type: &str) -> &'static str {
-    match raw_type.trim() {
+fn readable_message_type(message: &archive_domain::MessageV1) -> &'static str {
+    if message.is_forwarded_chat() {
+        return "合并转发";
+    }
+    match message.raw_type.trim() {
         "6" => return "位置",
         "13" => return "文档链接",
         "40" => return "音视频通话",
@@ -1623,7 +1626,7 @@ fn readable_message_type(value: &archive_domain::MessageType, raw_type: &str) ->
         | "570" | "573" | "579" => return "卡片",
         _ => {}
     }
-    match value {
+    match message.message_type {
         archive_domain::MessageType::Text => "文本",
         archive_domain::MessageType::Image => "图片",
         archive_domain::MessageType::Audio => "语音",
