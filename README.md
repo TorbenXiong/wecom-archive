@@ -6,7 +6,8 @@
 
 ## 开始使用
 
-Windows x64 下载 `WeComArchive.exe`。Linux x86-64 服务端首次开放试用，下载 `WeComArchive-linux-x86_64.tar.gz`，按 [Linux 部署说明](deploy/linux/README.md) 选择 Docker 或原生部署。Linux 通过浏览器管理归档，采集仍在获授权的 Windows 电脑上执行。
+- Windows x64 工作台下载 `WeComArchive.exe`。
+- Linux x86-64 服务端下载 `WeComArchive-linux-x86_64.tar.gz`，按 [Linux 部署说明](deploy/linux/README.md) 选择 Docker 或原生部署。通过浏览器管理归档，采集仍在获授权的 Windows 电脑上执行。
 
 ### Windows 工作台
 

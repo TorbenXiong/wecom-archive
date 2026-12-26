@@ -1,6 +1,6 @@
 # Linux 独立服务端
 
-适用于 Linux x86-64，首次开放试用。下载同一正式版本的 `WeComArchive-linux-x86_64.tar.gz` 和可选的 `WeComArchive.exe`。解压 Linux 包后进入 `WeComArchive-linux-x86_64/`，执行 `sha256sum -c SHA256SUMS`。浏览器可管理归档、采集计划、附件和导出。采集仍在获得授权的 Windows 设备上运行。
+适用于 Linux x86-64。下载 `WeComArchive-linux-x86_64.tar.gz`。如需生成或升级采集端，请同时下载同版本的 `WeComArchive.exe`。解压 Linux 包后进入 `WeComArchive-linux-x86_64/`，执行 `sha256sum -c SHA256SUMS`。浏览器可管理归档、采集计划、附件和导出。采集仍在获得授权的 Windows 设备上运行。
 
 ## 首次启动
 
