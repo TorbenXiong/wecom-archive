@@ -1,7 +1,7 @@
 use crate::{ApiError, AppState, authorize_enterprise_upload, decode_hex, is_valid_content_hash};
+use crate::{enterprise_crypto, secrets};
 use archive_transfer::media_reuse::{Availability, EncryptedManifest, MAX_ITEMS, Manifest, SCHEMA};
 use axum::{Json, extract::State, http::HeaderMap};
-use source_windows::{enterprise_crypto, secrets};
 use std::{collections::BTreeSet, path::Path, time::Duration};
 use zeroize::Zeroizing;
 
@@ -29,8 +29,11 @@ pub(crate) async fn availability(
             .find(|record| {
                 record.collector_id == owner && record.enabled && record.revoked_at.is_none()
             })
-            .map(|record| record.private_key_protected_hex.clone())
+            .map(|record| config.encryption_key(&record.key_id))
             .ok_or_else(ApiError::unauthorized)?
+            .ok_or_else(ApiError::store)?
+            .protected
+            .to_owned()
     };
     // Use the existing import admission limit so checks cannot run unbounded
     // alongside archive writes; a busy server can safely fall back to full uploads.

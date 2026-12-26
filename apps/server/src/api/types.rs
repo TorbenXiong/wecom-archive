@@ -298,6 +298,7 @@ pub(crate) struct CollectorResponse {
     pub(crate) organization_id: String,
     pub(crate) key_id: String,
     pub(crate) collector_id: String,
+    #[cfg(any(not(target_os = "linux"), test))]
     pub(crate) artifact: String,
     pub(crate) executable_generated: bool,
 }
@@ -335,6 +336,7 @@ pub(crate) struct ArchiveSummaryResponse {
     #[serde(flatten)]
     pub(crate) summary: archive_store::ArchiveSummary,
     pub(crate) local_collection_available: bool,
+    pub(crate) standalone: bool,
 }
 
 #[derive(Debug, Deserialize)]

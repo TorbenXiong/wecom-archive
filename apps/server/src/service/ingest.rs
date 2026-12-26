@@ -4,6 +4,7 @@ use crate::{
     authorize_enterprise_upload, decode_hex, encode_hex, is_valid_content_hash,
     persist_enterprise_config,
 };
+use crate::{enterprise_crypto, secrets};
 use archive_store::ArchiveStore;
 use archive_transfer::read_json;
 use axum::Json;
@@ -14,8 +15,6 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use sha2::Digest;
 use sha2::Sha256;
-use source_windows::enterprise_crypto;
-use source_windows::secrets as dpapi_protect;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -196,30 +195,12 @@ fn decode_enterprise_export(
     }) {
         return Err(ApiError::invalid_export());
     }
-    let protected_private_key_hex = config
-        .collectors
-        .iter()
-        .find(|record| {
-            record.key_id == package.key_id && !record.private_key_protected_hex.is_empty()
-        })
-        .map(|record| record.private_key_protected_hex.clone())
-        .or_else(|| {
-            if package.key_id == config.key_id {
-                Some(config.private_key_protected_hex.clone())
-            } else {
-                config
-                    .key_history
-                    .iter()
-                    .find(|record| record.key_id == package.key_id)
-                    .map(|record| record.private_key_protected_hex.clone())
-            }
-        })
+    let key = config
+        .encryption_key(&package.key_id)
         .ok_or_else(ApiError::invalid_export)?;
-    let protected_private_key =
-        decode_hex(&protected_private_key_hex).map_err(|_| ApiError::store())?;
-    let private_key = Zeroizing::new(
-        dpapi_protect::unprotect(&protected_private_key).map_err(|_| ApiError::store())?,
-    );
+    let protected_private_key = decode_hex(key.protected).map_err(|_| ApiError::store())?;
+    let private_key =
+        Zeroizing::new(secrets::unprotect(&protected_private_key).map_err(|_| ApiError::store())?);
     let ciphertext = std::mem::take(&mut package.ciphertext);
     let plaintext = Zeroizing::new(
         enterprise_crypto::decrypt(

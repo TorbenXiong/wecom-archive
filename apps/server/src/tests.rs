@@ -1,3 +1,4 @@
+use crate::enterprise_crypto;
 use archive_domain::ClientExportV1;
 use archive_export::{ExportFormat, ExportScope};
 use archive_store::ArchiveStore;
@@ -8,7 +9,6 @@ use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{Local, NaiveTime, TimeDelta, TimeZone};
 use sha2::{Digest, Sha256};
-use source_windows::enterprise_crypto;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -234,6 +234,20 @@ fn missing_or_unreadable_configuration_is_not_treated_as_a_new_installation() {
     assert!(!directory.0.join("enterprise-config.json.bak").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_archive_never_recreates_a_missing_configuration() {
+    for marker in ["archive.db", ACCESS_TOKEN_FILE] {
+        let directory = TestDirectory::new();
+        let path = directory.0.join(marker);
+        std::fs::write(&path, b"synthetic archive marker").unwrap();
+        assert!(load_enterprise_config(&directory.0).is_err());
+        assert!(!directory.0.join(ENTERPRISE_CONFIG_FILE).exists());
+        assert_eq!(std::fs::read(path).unwrap(), b"synthetic archive marker");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn legacy_local_archive_can_initialize_a_persistent_default_configuration() {
     let directory = TestDirectory::new();
@@ -1477,6 +1491,9 @@ async fn generated_collector_copies_the_configured_single_executable_template() 
             .starts_with(&format!("{}-", before.key_id))
     );
     assert!(response.file_name.ends_with(".exe"));
+    #[cfg(target_os = "linux")]
+    assert!(response.directory.is_empty());
+    #[cfg(not(target_os = "linux"))]
     assert_eq!(
         response.directory,
         directory.0.join("collectors").display().to_string()
@@ -1633,6 +1650,55 @@ async fn rotating_used_enterprise_key_preserves_it_for_existing_collectors() {
         record.key_id == before.key_id
             && record.private_key_protected_hex == before.private_key_protected_hex
     }));
+
+    let artifact: serde_json::Value = serde_json::from_str(&collector.artifact).unwrap();
+    let token = artifact["uploadToken"].as_str().unwrap();
+    let pulse = serde_json::from_value(serde_json::json!({"currentConfigRevision":0})).unwrap();
+    let Json(reply) = collector_heartbeat(
+        State(app_state.clone()),
+        AxumPath(collector.collector_id.clone()),
+        ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 12345))),
+        device_headers(token),
+        Json(pulse),
+    )
+    .await
+    .unwrap();
+    let desired = reply.control.unwrap().config;
+    assert_eq!(desired.key_id, before.key_id);
+    assert!(desired.public_key_hex == before.public_key_hex);
+
+    use archive_transfer::media_reuse::{EncryptedManifest, Manifest, MediaItem, SCHEMA};
+    let media = b"synthetic repeated media";
+    let hash = encode_hex(&Sha256::digest(media));
+    std::fs::create_dir(directory.0.join("media")).unwrap();
+    std::fs::write(directory.0.join("media").join(&hash), media).unwrap();
+    let manifest = Manifest {
+        schema: SCHEMA.into(),
+        request_id: Uuid::new_v4(),
+        items: vec![MediaItem {
+            content_hash: hash,
+            size_bytes: media.len() as u64,
+        }],
+    };
+    let encrypted = enterprise_crypto::encrypt(
+        &decode_hex(&desired.public_key_hex).unwrap(),
+        &serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let Json(availability) = crate::collector_media::availability(
+        State(app_state.clone()),
+        device_headers(token),
+        Json(EncryptedManifest {
+            schema: SCHEMA.into(),
+            wrapped_dek_hex: encode_hex(&encrypted.wrapped_dek),
+            nonce_hex: encode_hex(&encrypted.nonce),
+            ciphertext_hex: encode_hex(&encrypted.ciphertext),
+            authentication_tag_hex: encode_hex(&encrypted.tag),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(availability.present, vec![0]);
 
     let plaintext = export_bytes("轮换后的历史密钥仍可解密", Uuid::new_v4(), "batch-history");
     let export: archive_domain::ClientExportV1 = serde_json::from_slice(&plaintext).unwrap();
@@ -2802,7 +2868,8 @@ async fn generated_collector_heartbeat_update_and_revoke_flow() {
         .find(|collector| collector.collector_id == collector_id)
         .unwrap()
         .clone();
-    let desired = collector_desired_config(&app_state.enterprise_config.lock().unwrap(), &record);
+    let desired =
+        collector_desired_config(&app_state.enterprise_config.lock().unwrap(), &record).unwrap();
     let signed_payload = serde_json::to_vec(&json!({
         "schemaVersion": "collector-control.v1",
         "configRevision": enrollment["configRevision"],
@@ -3164,15 +3231,7 @@ async fn collectors_sharing_an_ip_keep_independent_registrations_and_files() {
             .join(&second.file_name)
             .is_file()
     );
-    drop(config);
-    let mut config = app_state.enterprise_config.lock().unwrap();
-    assert!(
-        collector_by_device_token(&mut config, &first_id, &device_headers(&first_token)).is_ok()
-    );
-    assert!(
-        collector_by_device_token(&mut config, &second_id, &device_headers(&second_token)).is_ok()
-    );
-    assert!(
-        collector_by_device_token(&mut config, &first_id, &device_headers(&second_token)).is_err()
-    );
+    assert!(collector_by_device_token(&config, &first_id, &device_headers(&first_token)).is_ok());
+    assert!(collector_by_device_token(&config, &second_id, &device_headers(&second_token)).is_ok());
+    assert!(collector_by_device_token(&config, &first_id, &device_headers(&second_token)).is_err());
 }

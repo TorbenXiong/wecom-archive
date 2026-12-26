@@ -3,6 +3,7 @@ use crate::{
     collector_by_device_token, decode_hex, encode_hex, persist_enterprise_config,
     require_super_admin, sha256_file,
 };
+use crate::{enterprise_crypto, secrets};
 use archive_transfer::software_update::{
     MAX_EXECUTABLE_BYTES, SignedSoftwareUpdate, SoftwareUpdate, newer, signing_payload,
 };
@@ -14,7 +15,6 @@ use axum::{
     response::Response,
 };
 use chrono::{TimeDelta, Utc};
-use source_windows::{enterprise_crypto, secrets};
 
 pub(crate) async fn request_collector_update(
     State(state): State<AppState>,
@@ -33,7 +33,8 @@ pub(crate) async fn request_collector_update(
         .iter_mut()
         .find(|c| c.collector_id == collector_id && c.revoked_at.is_none())
         .ok_or_else(ApiError::not_found)?;
-    if !collector.update_capable
+    if crate::find_collector_template().is_none()
+        || !collector.update_capable
         || !collector
             .client_version
             .as_deref()
@@ -69,7 +70,7 @@ pub(crate) fn signed_software_update(
     {
         return Ok(None);
     }
-    let executable = std::env::current_exe().map_err(|_| ApiError::store())?;
+    let executable = crate::find_collector_template().ok_or_else(ApiError::store)?;
     let size = std::fs::metadata(&executable)
         .map_err(|_| ApiError::store())?
         .len();
@@ -105,11 +106,12 @@ pub(crate) async fn download_collector_update(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     {
-        let mut config = state
+        let config = state
             .enterprise_config
             .lock()
             .map_err(|_| ApiError::store())?;
-        let collector = collector_by_device_token(&mut config, &collector_id, &headers)?;
+        let index = collector_by_device_token(&config, &collector_id, &headers)?;
+        let collector = &config.collectors[index];
         if !collector.update_capable
             || collector.software_update_request.as_deref() != Some(request_id.as_str())
             || collector.software_update_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
@@ -117,7 +119,7 @@ pub(crate) async fn download_collector_update(
             return Err(ApiError::not_found());
         }
     }
-    let executable = std::env::current_exe().map_err(|_| ApiError::store())?;
+    let executable = crate::find_collector_template().ok_or_else(ApiError::store)?;
     let file = tokio::fs::File::open(executable)
         .await
         .map_err(|_| ApiError::store())?;

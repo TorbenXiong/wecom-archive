@@ -47,6 +47,8 @@ import { resumeArchiveTaskStatus, type ServerImportResult } from "./lib/server-a
 import { clearMediaCache } from "./lib/media-cache";
 import "./styles.css";
 
+import { downloadWorkspaceFile, RemoteWorkspace } from "./lib/remote-workspace";
+
 type Section = "conversations" | "local-export" | "server-config" | "settings" | "archive-health" | "tasks";
 
 type PageAnchor = { context: string; page: number; id: string; shift: number };
@@ -147,6 +149,7 @@ export default function App() {
     const changed = nextSummary.revision !== archiveRevision.current;
     archiveRevision.current = nextSummary.revision;
     setSummary(nextSummary);
+    if (nextSummary.standalone) setSection((current) => current === "local-export" ? "conversations" : current);
     setSelectedId((current) => nextConversations.some((item) => item.id === current) ? current : (nextConversations[0]?.id ?? ""));
     return changed;
   };
@@ -232,7 +235,7 @@ export default function App() {
     if (!token || importing || pendingImport) return;
     const lowerName = file.name.toLowerCase();
     if (!lowerName.endsWith(".wca") && !lowerName.endsWith(".json")) {
-      setToast({ message: "只支持导入采集端生成的 .wca 加密包或本机导出的 JSON。", tone: "error" });
+      setToast({ message: summary.standalone ? "请选择 .wca 加密包或完整归档 JSON。" : "只支持导入采集端生成的 .wca 加密包或本机导出的 JSON。", tone: "error" });
       return;
     }
     setImporting(true);
@@ -339,8 +342,8 @@ export default function App() {
     setToast({
       message: `${label}：${result.fileName}，共 ${result.messageCount.toLocaleString("zh-CN")} 条消息。`,
       tone: "success",
-      actionLabel: "打开导出目录",
-      onAction: () => void openExportDirectory(token).catch((error) => setToast({ message: error instanceof Error ? error.message : "无法打开导出目录。", tone: "error" })),
+      actionLabel: summary.standalone ? "下载导出文件" : "打开导出目录",
+      onAction: () => void (summary.standalone ? downloadWorkspaceFile(token, "exports", result.taskId ?? "", result.fileName) : openExportDirectory(token)).catch((error) => setToast({ message: error instanceof Error ? error.message : "无法获取导出文件。", tone: "error" })),
     });
   };
 
@@ -493,7 +496,7 @@ export default function App() {
   if (!token) return <ServerAccessGate onConnect={connect} />;
 
   const collectionPercent = Math.max(0, Math.min(100, Math.round(collectionProgress.percent)));
-  return <div className="app-shell">
+  return <RemoteWorkspace value={Boolean(summary.standalone)}><div className="app-shell">
     <div className={section === "local-export" ? "workspace-grid local-export-mode" : isFullPageSection ? "workspace-grid settings-mode" : !superAdminEnabled || !selectedConversation.isGroup ? "workspace-grid no-detail" : detailCollapsed ? "workspace-grid detail-collapsed" : "workspace-grid"}>
       <Navigation active={section} onSelect={setSection} />
       {section === "archive-health" ? <ArchiveHealthPage token={token} onOpenTasks={() => setSection("tasks")} /> : section === "tasks" ? <TaskCenterPage token={token} superAdminEnabled={superAdminEnabled} /> : section === "server-config" ? <ServerConfigPage token={token} onTokenChanged={setToken} localCollectionAvailable={summary.local_collection_available} collectingLocal={collectingLocal || Boolean(pendingCollection)} onOpenLocalCollection={openLocalCollectionSetup} /> : section === "settings" ? <SettingsPage token={token} superAdminEnabled={superAdminEnabled} onSuperAdminChange={setSuperAdminEnabled} /> : section === "local-export" ? <LocalExportPage token={token} onCompleted={(result) => showExportCompleted(result, "本机导出完成")} onFailed={(error) => setToast({ message: error instanceof Error ? error.message : "本机导出失败。", tone: "error" })} /> : <>
@@ -520,7 +523,7 @@ export default function App() {
       {collectionTask && pendingCollection && <ArchiveTaskStatus progress={collectionTask} uncertain checking={collectingLocal} onRecheck={() => void recheckArchiveTask("collection")} onDismiss={() => { setPendingCollection(undefined); setCollectionTask(undefined); }} />}
     </div>
     {toast && <Toast tone={toast.tone} actionLabel={toast.actionLabel} onAction={toast.onAction} onClose={() => setToast(undefined)}>{toast.message}</Toast>}
-  </div>;
+  </div></RemoteWorkspace>;
 }
 
 function mapConversation(row: ServerConversation, index: number): ConversationSummary {

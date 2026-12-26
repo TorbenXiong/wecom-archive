@@ -11,6 +11,7 @@ use crate::{
     persist_enterprise_config, preserve_current_key_if_used, random_access_token,
     sanitize_file_component, signed_collector_control, upload_endpoint,
 };
+use crate::{enterprise_crypto, secrets};
 use archive_transfer::append_enterprise_collector_config;
 use axum::Json;
 use axum::extract::ConnectInfo;
@@ -21,8 +22,6 @@ use chrono::Local;
 use chrono::Utc;
 use sha2::Digest;
 use sha2::Sha256;
-use source_windows::enterprise_crypto;
-use source_windows::secrets as dpapi_protect;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -203,13 +202,16 @@ pub(crate) async fn update_enterprise_config(
             return Err(ApiError::invalid_query());
         }
         if key_id != config.key_id {
+            if config.encryption_key(&key_id).is_some() {
+                return Err(ApiError::invalid_query());
+            }
             preserve_current_key_if_used(&mut config);
             config.key_id = key_id;
             let (public_key, private_key) =
                 enterprise_crypto::generate_rsa_key_pair().map_err(|_| ApiError::store())?;
             config.public_key_hex = encode_hex(&public_key);
             config.private_key_protected_hex =
-                encode_hex(&dpapi_protect::protect(&private_key).map_err(|_| ApiError::store())?);
+                encode_hex(&secrets::protect(&private_key).map_err(|_| ApiError::store())?);
         }
     }
     config.organization_name = request.organization_name.trim().to_owned();
@@ -262,7 +264,7 @@ pub(crate) async fn rotate_enterprise_key(
     config.key_id = format!("key-{}", Uuid::new_v4().simple());
     config.public_key_hex = encode_hex(&public_key);
     config.private_key_protected_hex =
-        encode_hex(&dpapi_protect::protect(&private_key).map_err(|_| ApiError::store())?);
+        encode_hex(&secrets::protect(&private_key).map_err(|_| ApiError::store())?);
     persist_enterprise_config(&state.data_root, &config)?;
     *current = config;
     Ok(Json(enterprise_config_response(&current)))
@@ -308,6 +310,7 @@ pub(crate) async fn generate_collector(
         key_id: key_id.clone(),
         created_at: now.to_rfc3339(),
         file_name: String::new(),
+        executable_sha256: None,
         organization_name: config.organization_name.clone(),
         collection_notice: config.collection_notice.clone(),
         upload_url: upload_url.clone(),
@@ -336,7 +339,7 @@ pub(crate) async fn generate_collector(
         manual_collection_request_id: None,
         last_manual_collection_request_id: None,
     };
-    let desired = collector_desired_config(&config, &record);
+    let desired = collector_desired_config(&config, &record)?;
     let control = signed_collector_control(&config, desired.clone())?;
     let artifact = serde_json::json!({
         "schemaVersion": "enterprise-collector.v1",
@@ -374,34 +377,54 @@ pub(crate) async fn generate_collector(
     );
     let collector_root = state.data_root.join("collectors");
     std::fs::create_dir_all(&collector_root).map_err(|_| ApiError::store())?;
+    let metadata = std::fs::symlink_metadata(&collector_root).map_err(|_| ApiError::store())?;
+    if !metadata.is_dir() || source_windows::atomic_file::is_link(&metadata) {
+        return Err(ApiError::store());
+    }
     let executable_path = collector_root.join(&file_name);
     let partial_executable = collector_root.join(format!(".{file_name}.{collector_id}.partial"));
-    let executable_generated = state
+    let template = state
         .collector_template
         .as_deref()
         .filter(|template| template.is_file())
         .cloned()
-        .or_else(find_collector_template)
-        .is_some_and(|template| {
-            let generated = (|| -> Result<(), std::io::Error> {
-                std::fs::copy(template, &partial_executable)?;
-                append_enterprise_collector_config(&partial_executable, artifact_text.as_bytes())
-                    .map_err(std::io::Error::other)?;
-                if executable_path.exists() {
-                    std::fs::remove_file(&executable_path)?;
-                }
-                std::fs::rename(&partial_executable, &executable_path)?;
-                Ok(())
-            })()
-            .is_ok();
-            if !generated {
-                let _ = std::fs::remove_file(&partial_executable);
+        .or_else(find_collector_template);
+    #[cfg(all(target_os = "linux", not(test)))]
+    let template = template.filter(|path| find_collector_template().as_ref() == Some(path));
+    let executable_generated = template.is_some_and(|template| {
+        let Ok(mut output) = std::fs::File::create_new(&partial_executable) else {
+            return false;
+        };
+        let generated = (|| -> Result<(), std::io::Error> {
+            let mut source = std::fs::File::open(template)?;
+            std::io::copy(&mut source, &mut output)?;
+            drop(output);
+            #[cfg(all(target_os = "linux", not(test)))]
+            if !crate::sha256_file(&partial_executable)?.eq_ignore_ascii_case(
+                &std::env::var("WECOM_ARCHIVE_COLLECTOR_SHA256").unwrap_or_default(),
+            ) {
+                return Err(std::io::Error::other("invalid template"));
             }
-            generated
-        });
+            append_enterprise_collector_config(&partial_executable, artifact_text.as_bytes())
+                .map_err(std::io::Error::other)?;
+            std::fs::hard_link(&partial_executable, &executable_path)?;
+            Ok(())
+        })()
+        .is_ok();
+        let _ = std::fs::remove_file(&partial_executable);
+        generated
+    });
     if executable_generated {
         let mut record = record;
         record.file_name = file_name.clone();
+        #[cfg(target_os = "linux")]
+        {
+            record.executable_sha256 =
+                Some(crate::sha256_file(&executable_path).map_err(|_| {
+                    let _ = std::fs::remove_file(&executable_path);
+                    ApiError::store()
+                })?);
+        }
         config.collectors.push(record);
         if let Err(error) = persist_enterprise_config(&state.data_root, &config) {
             let _ = std::fs::remove_file(&executable_path);
@@ -414,10 +437,15 @@ pub(crate) async fn generate_collector(
     }
     Ok(Json(CollectorResponse {
         file_name,
-        directory: collector_root.display().to_string(),
+        directory: if cfg!(target_os = "linux") {
+            String::new()
+        } else {
+            collector_root.display().to_string()
+        },
         organization_id: current.organization_id.clone(),
         key_id,
         collector_id,
+        #[cfg(any(not(target_os = "linux"), test))]
         artifact: artifact_text,
         executable_generated,
     }))
@@ -450,18 +478,24 @@ pub(crate) async fn get_collection_targets(
         .enterprise_config
         .lock()
         .map_err(|_| ApiError::store())?;
-    Ok(Json(collection_target_response(
-        &config,
-        &state.data_root,
-        Local::now(),
-    )))
+    let mut response = collection_target_response(&config, &state.data_root, Local::now());
+    if state.local_collector.is_none() {
+        response.targets.retain(|target| target.kind != "server");
+    }
+    if cfg!(target_os = "linux") && state.collector_template.is_none() {
+        for target in &mut response.targets {
+            target.update_available = false;
+            target.update_version = None;
+        }
+    }
+    Ok(Json(response))
 }
 
-pub(crate) fn collector_by_device_token<'a>(
-    config: &'a mut EnterpriseConfig,
+pub(crate) fn collector_by_device_token(
+    config: &EnterpriseConfig,
     collector_id: &str,
     headers: &HeaderMap,
-) -> Result<&'a mut EnterpriseCollectorRecord, ApiError> {
+) -> Result<usize, ApiError> {
     let token = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -470,10 +504,13 @@ pub(crate) fn collector_by_device_token<'a>(
     let token_hash = encode_hex(&Sha256::digest(token.as_bytes()));
     config
         .collectors
-        .iter_mut()
-        .find(|collector| {
+        .iter()
+        .position(|collector| {
             collector.collector_id == collector_id
-                && collector.upload_token_sha256 == token_hash
+                && crate::constant_time_equal(
+                    collector.upload_token_sha256.as_bytes(),
+                    token_hash.as_bytes(),
+                )
                 && collector.revoked_at.is_none()
         })
         .ok_or_else(ApiError::unauthorized)
@@ -499,11 +536,13 @@ pub(crate) async fn collector_heartbeat(
         .enterprise_config
         .lock()
         .map_err(|_| ApiError::store())?;
-    let mut config = current.clone();
     // Multiple devices can share one NAT or proxy address. Only the authenticated
     // collector identity may be updated; retiring other identities is explicit.
-    let snapshot = {
-        let collector = collector_by_device_token(&mut config, &collector_id, &headers)?;
+    let index = collector_by_device_token(&current, &collector_id, &headers)?;
+    let original = &current.collectors[index];
+    let mut snapshot = original.clone();
+    {
+        let collector = &mut snapshot;
         collector.last_seen_at = Some(Utc::now().to_rfc3339());
         collector.last_client_ip = Some(client_ip.clone());
         collector.client_version = request.client_version;
@@ -533,20 +572,22 @@ pub(crate) async fn collector_heartbeat(
             collector.manual_collection_request_id = None;
             collector.config_revision = collector.config_revision.saturating_add(1);
         }
-        collector.clone()
-    };
+    }
+    let save_now = original.manual_collection_request_id != snapshot.manual_collection_request_id
+        || original.software_update_request != snapshot.software_update_request
+        || original.last_upload_at != snapshot.last_upload_at;
     let collector_diagnostics = request.diagnostics;
     let should_send = request.current_config_revision.unwrap_or(0) < snapshot.config_revision;
     let control = if should_send {
         Some(signed_collector_control(
-            &config,
-            collector_desired_config(&config, &snapshot),
+            &current,
+            collector_desired_config(&current, &snapshot)?,
         )?)
     } else {
         None
     };
     let response = CollectorHeartbeatResponse {
-        software_update: crate::signed_software_update(&config, &snapshot)?,
+        software_update: crate::signed_software_update(&current, &snapshot)?,
         status: if snapshot.enabled {
             "ok".into()
         } else {
@@ -555,8 +596,13 @@ pub(crate) async fn collector_heartbeat(
         config: control.as_ref().map(|value| value.config.clone()),
         control,
     };
-    persist_enterprise_config(&state.data_root, &config)?;
-    *current = config;
+    let previous = std::mem::replace(&mut current.collectors[index], snapshot.clone());
+    if save_now && let Err(error) = persist_enterprise_config(&state.data_root, &current) {
+        current.collectors[index] = previous;
+        return Err(error);
+    }
+    current.heartbeat_pending = !save_now;
+    drop(current);
     for event in collector_diagnostics.into_iter().take(100) {
         let event_name = event.event.trim();
         if event_name.is_empty() {
@@ -568,7 +614,7 @@ pub(crate) async fn collector_heartbeat(
         );
         diagnostics::collector(&snapshot.collector_id, event_name, &details);
     }
-    diagnostics::write(
+    diagnostics::verbose(
         "collector_heartbeat_response",
         &format!(
             "should_send_control={};hidden_mode={};revision={}",
@@ -596,7 +642,7 @@ pub(crate) async fn get_collector(
     Ok(Json(serde_json::json!({
         "collector": collector_plan_responses(&config, Some(&state.data_root.join("collectors")), Local::now()).into_iter().find(|item| item.collector_id == collector_id),
         "status": collector_status(collector, Utc::now()),
-        "config": collector_desired_config(&config, collector),
+        "config": collector_desired_config(&config, collector)?,
     })))
 }
 
@@ -631,15 +677,16 @@ pub(crate) async fn update_collector(
     }
     collector.schedule = request.schedule;
     collector.config_revision = collector.config_revision.saturating_add(1);
-    persist_enterprise_config(&state.data_root, &config)?;
-    *current = config;
-    let snapshot = current
+    let snapshot = config
         .collectors
         .iter()
         .find(|item| item.collector_id == collector_id)
         .ok_or_else(ApiError::invalid_query)?;
+    let desired = collector_desired_config(&config, snapshot)?;
+    persist_enterprise_config(&state.data_root, &config)?;
+    *current = config;
     Ok(Json(
-        serde_json::json!({ "config": collector_desired_config(&current, snapshot), "status": "updated" }),
+        serde_json::json!({ "config": desired, "status": "updated" }),
     ))
 }
 
@@ -717,6 +764,39 @@ pub(crate) async fn open_collector_directory(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn find_collector_template() -> Option<PathBuf> {
     std::env::current_exe().ok().filter(|path| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn find_collector_template() -> Option<PathBuf> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = PathBuf::from(std::env::var_os("WECOM_ARCHIVE_COLLECTOR_TEMPLATE")?);
+    let expected = std::env::var("WECOM_ARCHIVE_COLLECTOR_SHA256").ok()?;
+    let version = std::env::var("WECOM_ARCHIVE_COLLECTOR_VERSION").ok()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !path.is_absolute()
+        || !meta.is_file()
+        || version != env!("CARGO_PKG_VERSION")
+        || meta.len() > archive_transfer::software_update::MAX_EXECUTABLE_BYTES
+        || !crate::is_valid_content_hash(&expected)
+        || !crate::sha256_file(&path)
+            .ok()?
+            .eq_ignore_ascii_case(&expected)
+        || archive_transfer::read_enterprise_collector_config(&path).is_ok()
+    {
+        return None;
+    }
+    let mut file = std::fs::File::open(&path).ok()?;
+    let mut header = [0; 64];
+    file.read_exact(&mut header).ok()?;
+    if &header[..2] != b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(header[60..].try_into().ok()?);
+    file.seek(SeekFrom::Start(offset.into())).ok()?;
+    let mut pe = [0; 26];
+    file.read_exact(&mut pe).ok()?;
+    (&pe[..6] == b"PE\0\0\x64\x86" && pe[24..] == [0x0b, 0x02]).then_some(path)
 }

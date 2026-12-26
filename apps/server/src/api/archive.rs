@@ -30,6 +30,7 @@ pub(crate) async fn archive_summary(
     Ok(Json(ArchiveSummaryResponse {
         summary,
         local_collection_available,
+        standalone: cfg!(target_os = "linux") && !local_collection_available,
     }))
 }
 

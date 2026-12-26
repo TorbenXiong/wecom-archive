@@ -227,7 +227,7 @@ export function ConversationList({
           && element.scrollHeight - element.scrollTop - element.clientHeight < 240) paging.onLoadMore();
       }}>
         <button className="collected-users-summary" type="button" onClick={() => setShowCollectedUsers(true)}><Users size={15} /><span>已收集 <strong>{collectedUsers.length.toLocaleString("zh-CN")}</strong> 位用户聊天记录</span></button>
-        {conversations.length === 0 ? <div className="conversation-empty">尚无归档数据，可采集本机或使用专属采集端。</div> : conversations.map((conversation) => (
+        {conversations.length === 0 ? <div className="conversation-empty">{localCollectionAvailable ? "尚无归档数据，可采集本机或使用专属采集端。" : "尚无归档数据，可导入归档或使用采集端上传。"}</div> : conversations.map((conversation) => (
           <button
             aria-current={selectedId === conversation.id ? "true" : undefined}
             className={selectedId === conversation.id ? "conversation-item selected" : "conversation-item"}
@@ -255,7 +255,7 @@ export function ConversationList({
               {collectingLocal ? "采集中…" : "采集本机"}
             </button>
           </div>}
-          <label className={importing ? "conversation-footer-action disabled" : "conversation-footer-action"} title="支持采集端 .wca 加密包和本机导出的 JSON">
+          <label className={importing ? "conversation-footer-action disabled" : "conversation-footer-action"} title="支持采集端 .wca 加密包和完整归档 JSON">
             <Upload size={14} /><span>{importing ? "导入中" : "导入"}</span>
             <input aria-label="导入会话" type="file" accept=".wca,.json" hidden disabled={importing} onChange={(event) => { const file = event.target.files?.[0]; if (file) onImport(file); event.currentTarget.value = ""; }} />
           </label>

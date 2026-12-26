@@ -1,4 +1,5 @@
 //! Durable, payload-free receipts. An interrupted receipt is never a failure receipt.
+use crate::collector_uploads::{UploadBinding, UploadRegistry};
 use crate::{ApiError, AppState, ExportResponse, ImportResponse, authorize};
 use axum::{
     Json,
@@ -31,6 +32,8 @@ pub(crate) struct HistoryRecord {
     pub import_result: Option<ImportResponse>,
     pub output: Option<OutputReceipt>,
     pub verification: Option<Verification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload: Option<UploadBinding>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +81,9 @@ fn terminal(status: &str) -> bool {
 
 impl HistoryRecord {
     fn validate(&self) -> Result<(), ApiError> {
+        if let Some(binding) = &self.upload {
+            binding.validate(self)?;
+        }
         let known_kind = matches!(
             self.kind.as_str(),
             "import"
@@ -177,7 +183,9 @@ impl TaskHistory {
             }
             if !terminal(&record.status) {
                 record.status = "unknown".into();
-                record.updated_at = Utc::now().to_rfc3339();
+                if record.upload.is_none() {
+                    record.updated_at = Utc::now().to_rfc3339();
+                }
                 source_windows::atomic_file::write(
                     &entry.path(),
                     &serde_json::to_vec(&record).map_err(|_| ApiError::store())?,
@@ -195,6 +203,15 @@ impl TaskHistory {
         }))
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn has_active_tasks(&self) -> Result<bool, String> {
+        let inner = self.inner.lock().map_err(|_| "任务状态不可用。")?;
+        Ok(inner
+            .records
+            .values()
+            .any(|record| !terminal(&record.status)))
+    }
+
     pub fn get(&self, id: &str) -> Result<Option<HistoryRecord>, ApiError> {
         Ok(self
             .inner
@@ -206,6 +223,31 @@ impl TaskHistory {
     }
 
     pub fn begin(self: &Arc<Self>, id: String, kind: &str) -> Result<HistoryHandle, ApiError> {
+        self.register(id, kind, None)
+    }
+
+    pub fn begin_upload(
+        self: &Arc<Self>,
+        binding: UploadBinding,
+    ) -> Result<HistoryHandle, ApiError> {
+        self.register(
+            uuid::Uuid::now_v7().to_string(),
+            "collector_upload",
+            Some(binding),
+        )
+    }
+
+    pub fn restore_uploads(&self) -> Result<UploadRegistry, ApiError> {
+        let inner = self.inner.lock().map_err(|_| ApiError::store())?;
+        UploadRegistry::recover(inner.records.values())
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        id: String,
+        kind: &str,
+        upload: Option<UploadBinding>,
+    ) -> Result<HistoryHandle, ApiError> {
         let parsed = uuid::Uuid::parse_str(&id).map_err(|_| ApiError::invalid_query())?;
         if parsed.is_nil() || parsed.to_string() != id {
             return Err(ApiError::invalid_query());
@@ -228,6 +270,7 @@ impl TaskHistory {
             import_result: None,
             output: None,
             verification: None,
+            upload,
         };
         self.save(&record).inspect_err(|_| {
             inner.persistence_error = true;
@@ -405,6 +448,10 @@ pub(crate) async fn list(
             .into_iter()
             .skip(query.offset.unwrap_or(0))
             .take(query.limit.unwrap_or(50).clamp(1, 200))
+            .map(|mut record| {
+                record.upload = None;
+                record
+            })
             .collect(),
         total,
         persistence_error: inner.persistence_error,

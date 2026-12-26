@@ -324,6 +324,67 @@ fn assert_clean(state: &AppState) {
 }
 
 #[tokio::test]
+async fn upload_receipts_survive_restart_with_identity_quota_and_original_expiry() {
+    let directory = TestDirectory::new();
+    let original = state(&directory);
+    devices(&original);
+    let data = package(&original, "synthetic restart");
+    let id = Uuid::new_v4();
+    start(&original, TOKEN_A, id, &data).await;
+    let before = wait_for(&original, TOKEN_A, id, |r| r["status"] == "completed").await;
+    let bad = Uuid::new_v4();
+    let _ = bounded_start(
+        State(original.clone()),
+        upload_headers(TOKEN_A, &data),
+        AxumPath(bad.to_string()),
+        Body::from("{}"),
+    )
+    .await
+    .unwrap();
+    wait_for(&original, TOKEN_A, bad, |r| r["status"] == "failed").await;
+    drop(original);
+    let mut restarted = state(&directory);
+    restarted.enterprise_config =
+        Arc::new(Mutex::new(load_enterprise_config(&directory.0).unwrap()));
+    restarted.collector_uploads = Arc::new(Mutex::new(
+        restarted.task_history.restore_uploads().unwrap(),
+    ));
+    assert_eq!(status(&restarted, TOKEN_A, id).await.unwrap(), before);
+    assert_eq!(
+        status(&restarted, TOKEN_A, bad).await.unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(
+        status(&restarted, TOKEN_B, id).await.unwrap_err().status,
+        StatusCode::NOT_FOUND
+    );
+    let duplicate = bounded_start(
+        State(restarted.clone()),
+        upload_headers(TOKEN_A, &data),
+        AxumPath(id.to_string()),
+        Body::from("{}"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    for entry in std::fs::read_dir(directory.0.join("task-history")).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(!text.contains(DEVICE_A) && !text.contains(TOKEN_A));
+        let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+        record["updatedAt"] = serde_json::json!((Utc::now() - TimeDelta::hours(2)).to_rfc3339());
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+    let history = crate::task_history::TaskHistory::open(&directory.0).unwrap();
+    restarted.collector_uploads = Arc::new(Mutex::new(history.restore_uploads().unwrap()));
+    assert_eq!(
+        status(&restarted, TOKEN_A, id).await.unwrap_err().status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn device_upload_results_bind_payload_and_are_isolated_between_devices() {
     let directory = TestDirectory::new();
     let state = state(&directory);

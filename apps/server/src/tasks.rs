@@ -16,7 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const RETENTION: Duration = Duration::from_secs(60 * 60);
+pub(crate) const RETENTION: Duration = Duration::from_secs(60 * 60);
 const MAX_TASKS: usize = 128;
 
 #[derive(Default)]

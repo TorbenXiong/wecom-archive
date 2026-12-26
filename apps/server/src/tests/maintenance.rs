@@ -4,6 +4,7 @@ use crate::maintenance::{
     verify_backup,
 };
 
+#[cfg(windows)]
 mod fault_drill;
 
 struct Fixture {
@@ -94,7 +95,7 @@ impl Fixture {
         std::fs::write(source.join("media").join(&hash), bytes).unwrap();
         std::fs::write(
             base.0.join("source-roots.dpapi"),
-            source_windows::secrets::protect(b"[]").unwrap(),
+            crate::secrets::protect(b"[]").unwrap(),
         )
         .unwrap();
         std::fs::create_dir(source.join("work")).unwrap();
@@ -237,7 +238,7 @@ fn tampered_missing_extra_and_traversal_files_are_rejected_before_restore() {
 fn undecryptable_credentials_cannot_be_restored_even_with_a_matching_file_hash() {
     let fixture = Fixture::new();
     let backup = fixture.backup();
-    let token = backup.join("serverData/access-token.dpapi");
+    let token = backup.join("serverData").join(ACCESS_TOKEN_FILE);
     std::fs::write(&token, b"not a DPAPI credential").unwrap();
     let path = backup.join("backup-manifest.json");
     let mut manifest: serde_json::Value =
@@ -246,7 +247,7 @@ fn undecryptable_credentials_cannot_be_restored_even_with_a_matching_file_hash()
         .as_array_mut()
         .unwrap()
         .iter_mut()
-        .find(|f| f["path"] == "serverData/access-token.dpapi")
+        .find(|f| f["path"] == format!("serverData/{ACCESS_TOKEN_FILE}"))
         .unwrap();
     file["bytes"] = json!(std::fs::metadata(&token).unwrap().len());
     file["sha256"] = json!(sha256_file(&token).unwrap());

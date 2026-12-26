@@ -1,9 +1,11 @@
 import { FolderOpen, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 import { openExportDirectory } from "../lib/server-api";
+import { useRemoteWorkspace } from "../lib/remote-workspace";
 
 export function ExportDirectoryButton({ token, onFailed }: { token: string; onFailed: (error: unknown) => void }) {
   const [opening, setOpening] = useState(false);
+  if (useRemoteWorkspace()) return null;
   const open = async () => {
     if (opening) return;
     setOpening(true);

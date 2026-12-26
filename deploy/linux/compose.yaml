@@ -1,0 +1,33 @@
+services:
+  server:
+    image: wecom-archive-server:0.0.24-linux-amd64
+    pull_policy: never
+    build: .
+    platform: linux/amd64
+    user: "${ARCHIVE_UID:-10001}:${ARCHIVE_GID:-10001}"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${ARCHIVE_PORT:-9812}:9812"
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev,noexec
+    environment:
+      WECOM_ARCHIVE_SERVER_LISTEN: "0.0.0.0:9812"
+      WECOM_ARCHIVE_SERVER_ALLOW_REMOTE: "true"
+      WECOM_ARCHIVE_SERVER_DATA: "${ARCHIVE_DATA:-/state/serverData}"
+    volumes:
+      - type: bind
+        source: ./private/state
+        target: /state
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./private/credentials
+        target: /credentials
+        read_only: true
+        bind:
+          create_host_path: false

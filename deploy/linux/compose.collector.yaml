@@ -1,0 +1,13 @@
+services:
+  server:
+    environment:
+      WECOM_ARCHIVE_COLLECTOR_TEMPLATE: /template/WeComArchive.exe
+      WECOM_ARCHIVE_COLLECTOR_SHA256: "${ARCHIVE_TEMPLATE_SHA256:?请设置可信 Windows 模板的 SHA-256}"
+      WECOM_ARCHIVE_COLLECTOR_VERSION: "${ARCHIVE_TEMPLATE_VERSION:?请设置 Windows 模板版本}"
+    volumes:
+      - type: bind
+        source: ./private/WeComArchive.exe
+        target: /template/WeComArchive.exe
+        read_only: true
+        bind:
+          create_host_path: false

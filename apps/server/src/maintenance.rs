@@ -1,9 +1,10 @@
 //! Offline maintenance. These operations never start a listener or a collector.
+use crate::secrets;
 use crate::{ACCESS_TOKEN_FILE, DATA_ROOT_ENV, ENTERPRISE_CONFIG_FILE, EnterpriseConfig};
 use archive_store::{ArchiveStore, StoreError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use source_windows::{atomic_file, secrets};
+use source_windows::atomic_file;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -15,8 +16,15 @@ pub(crate) const RESTORE_PENDING_FILE: &str = "restore-pending.json";
 const MANIFEST: &str = "backup-manifest.json";
 const FAILED: &str = "备份或恢复未完成，原数据已保留。请检查磁盘空间、目录权限及文件占用后重试。";
 const INVALID: &str = "备份校验失败：文件、数据库、附件或格式不完整。原数据未修改。";
+#[cfg(not(target_os = "linux"))]
 const CREDENTIALS: &str =
     "无法解密备份凭据。请使用备份所属电脑及 Windows 用户恢复，不会重新生成身份或密钥。";
+#[cfg(target_os = "linux")]
+const CREDENTIALS: &str = "无法解密备份凭据，请检查独立主密钥。";
+#[cfg(not(target_os = "linux"))]
+const PROGRAM: &str = "WeComArchive.exe";
+#[cfg(target_os = "linux")]
+const PROGRAM: &str = "wecom-archive-server";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -147,10 +155,7 @@ fn relative_path(value: &str) -> Result<PathBuf, String> {
             return Err(INVALID.into());
         }
     }
-    if value != "WeComArchive.exe"
-        && value != "source-roots.dpapi"
-        && !value.starts_with("serverData/")
-    {
+    if value != PROGRAM && value != "source-roots.dpapi" && !value.starts_with("serverData/") {
         return Err(INVALID.into());
     }
     if let Some(relative) = value.strip_prefix("serverData/")
@@ -240,6 +245,11 @@ impl OwnedDirectory {
         checked_directory(parent)?;
         let parent = parent.canonicalize().map_err(|_| FAILED)?;
         let path = parent.join(format!(".wecom-{}.partial", Uuid::new_v4().simple()));
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+            .create(&path)
+            .map_err(|_| FAILED)?;
+        #[cfg(not(target_os = "linux"))]
         fs::create_dir(&path).map_err(|_| FAILED)?;
         Ok(Self {
             path,
@@ -305,12 +315,12 @@ pub fn create_backup(
     checked_file(&root.join("archive.db"))?;
     ArchiveStore::backup_to(&root.join("archive.db"), &server.join("archive.db"))
         .map_err(|_| FAILED)?;
-    copy_file(executable, &stage.path.join("WeComArchive.exe"))?;
+    copy_file(executable, &stage.path.join(PROGRAM))?;
     let roots = executable
         .parent()
         .ok_or(INVALID)?
         .join("source-roots.dpapi");
-    if roots.try_exists().map_err(|_| FAILED)? {
+    if !cfg!(target_os = "linux") && roots.try_exists().map_err(|_| FAILED)? {
         copy_file(&roots, &stage.path.join("source-roots.dpapi"))?;
     }
     let mut manifest = Manifest {
@@ -362,11 +372,12 @@ fn read_manifest(root: &Path) -> Result<Manifest, String> {
             return Err(INVALID.into());
         }
     }
+    let token_file = format!("serverData/{ACCESS_TOKEN_FILE}");
     for required in [
-        "WeComArchive.exe",
+        PROGRAM,
         "serverData/archive.db",
         "serverData/enterprise-config.json",
-        "serverData/access-token.dpapi",
+        token_file.as_str(),
     ] {
         if !manifest.files.iter().any(|f| f.path == required) {
             return Err(INVALID.into());
@@ -438,6 +449,29 @@ fn validate_server(server: &Path) -> Result<(), String> {
     if std::str::from_utf8(&token).map_err(|_| CREDENTIALS)?.len() < 24 {
         return Err(CREDENTIALS.into());
     }
+    validate_private_keys(&config)?;
+    let store = ArchiveStore::open_read_only(&server.join("archive.db")).map_err(|_| INVALID)?;
+    store.verify_integrity().map_err(|_| INVALID)?;
+    store
+        .visit_verified_media(|hash, size| {
+            let invalid = || StoreError::Invalid("BACKUP_MEDIA_INVALID".into());
+            if !crate::is_valid_content_hash(hash) {
+                return Err(invalid());
+            }
+            let media = server.join("media").join(hash);
+            checked_file(&media).map_err(|_| invalid())?;
+            if size.is_some_and(|s| fs::metadata(&media).map(|m| m.len() != s).unwrap_or(true))
+                || crate::sha256_file(&media).map_err(|_| invalid())? != hash
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+        .map_err(|_| INVALID)?;
+    Ok(())
+}
+
+pub(crate) fn validate_private_keys(config: &EnterpriseConfig) -> Result<(), String> {
     let keys = std::iter::once(&config.private_key_protected_hex)
         .chain(std::iter::once(&config.signing_private_key_protected_hex))
         .chain(
@@ -460,24 +494,6 @@ fn validate_server(server: &Path) -> Result<(), String> {
             return Err(CREDENTIALS.into());
         }
     }
-    let store = ArchiveStore::open_read_only(&server.join("archive.db")).map_err(|_| INVALID)?;
-    store.verify_integrity().map_err(|_| INVALID)?;
-    store
-        .visit_verified_media(|hash, size| {
-            let invalid = || StoreError::Invalid("BACKUP_MEDIA_INVALID".into());
-            if !crate::is_valid_content_hash(hash) {
-                return Err(invalid());
-            }
-            let media = server.join("media").join(hash);
-            checked_file(&media).map_err(|_| invalid())?;
-            if size.is_some_and(|s| fs::metadata(&media).map(|m| m.len() != s).unwrap_or(true))
-                || crate::sha256_file(&media).map_err(|_| invalid())? != hash
-            {
-                return Err(invalid());
-            }
-            Ok(())
-        })
-        .map_err(|_| INVALID)?;
     Ok(())
 }
 
@@ -507,6 +523,15 @@ pub fn restore_backup(
         }
     }
     validate_payload(&stage.path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            stage.path.join("serverData"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .map_err(|_| FAILED)?;
+    }
     atomic_file::write(
         &stage.path.join("serverData").join(RESTORE_PENDING_FILE),
         b"{\"schema\":\"restore-review.v1\"}",

@@ -1,4 +1,5 @@
 import { Activity, Download, ListChecks, MessagesSquare, ServerCog, Settings } from "lucide-react";
+import { useRemoteWorkspace } from "../lib/remote-workspace";
 
 type Section = "conversations" | "local-export" | "server-config" | "settings" | "archive-health" | "tasks";
 
@@ -16,12 +17,15 @@ const items: Array<{ id: Section; label: string; icon: typeof MessagesSquare }> 
 ];
 
 export function Navigation({ active, onSelect }: NavigationProps) {
+  const remote = useRemoteWorkspace();
   return (
     <nav className="primary-nav" aria-label="主导航">
-      {items.map(({ id, label, icon: Icon }) => (
+      {items.filter(({ id }) => !remote || id !== "local-export").map(({ id, label, icon: Icon }) => (
         <button
           className={active === id ? "nav-item active" : "nav-item"}
           key={id}
+          aria-label={label}
+          title={label}
           onClick={() => onSelect(id)}
           type="button"
         >
@@ -32,6 +36,8 @@ export function Navigation({ active, onSelect }: NavigationProps) {
       <div className="nav-spacer" />
       <button
         className={active === "settings" ? "nav-item nav-settings active" : "nav-item nav-settings"}
+        aria-label="设置"
+        title="设置"
         onClick={() => onSelect("settings")}
         type="button"
       >

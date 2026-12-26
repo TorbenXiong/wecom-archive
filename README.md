@@ -6,6 +6,10 @@
 
 ## 开始使用
 
+Windows x64 下载 `WeComArchive.exe`。Linux x86-64 服务端首次开放试用，下载 `WeComArchive-linux-x86_64.tar.gz`，按 [Linux 部署说明](deploy/linux/README.md) 选择 Docker 或原生部署。Linux 通过浏览器管理归档，采集仍在获授权的 Windows 电脑上执行。
+
+### Windows 工作台
+
 1. 下载并运行 `WeComArchive.exe`。
 2. 只想导出本机记录：在“本机”选择格式，点击“开始导出”。
 3. 需要查阅和搜索：在“会话”点击“采集本机”；也可导入采集端生成的 `.wca` 文件。

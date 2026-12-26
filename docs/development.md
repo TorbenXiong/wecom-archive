@@ -44,7 +44,22 @@ cargo build --release --locked --offline --bin WeComArchive
 `build:client` 生成采集端界面资源，`build:server` 生成归档工作台资源；采集端文件由服务端配置页按需生成。
 前端构建完成后再编译 Rust，避免嵌入旧资源。以上命令要求工具链和依赖已在本机准备好；`--offline` 不下载缺失依赖。
 
-## 打包
+## Linux 服务端验收
+
+按 [Linux 部署说明](../deploy/linux/README.md) 构建镜像。跨平台验收在 Windows 执行，需要同版未绑定的 `target/release/WeComArchive.exe` 和已加载的 Linux 镜像。
+
+```powershell
+cargo build --locked --offline -p wecom-archive-server --example acceptance-fixtures
+node scripts/acceptance/linux.mjs wecom-archive-server:0.0.24-linux-amd64
+```
+
+验收使用临时 Docker 卷、回环端口和合成数据。仅提取绑定信息，不启动采集端。覆盖签名、密钥轮换、加密上传、设备隔离、下载、停机、重启及离线维护。
+
+升级验收在上述命令末尾加 `--upgrade`。先将本版正式候选包放到 `artifacts/WeComArchive-linux-x86_64.tar.gz`。在 `target/upgrade-baseline/` 放置支持升级接口的上一版 Linux 程序 `wecom-archive-server`、同版未绑定的 `WeComArchive.exe` 和仅含版本号的 `version` 文件。首次发布可在隔离构建目录用上一版本号编译含升级接口的服务端，另用旧程序创建的归档验证兼容性。
+
+测试通过只读挂载的本地发布目录校验实际候选包，无需提前公开版本。覆盖错误摘要、超管开关、过期确认、新程序启动失败回滚、上传中升级、模板切换及容器重建。生产部署不设置 `WECOM_ARCHIVE_RELEASE_DIR`。
+
+## Windows 打包
 
 使用 PowerShell 运行：
 

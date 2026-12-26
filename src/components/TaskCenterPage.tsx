@@ -2,11 +2,13 @@ import { useEffect, useState } from "react";
 import { CheckCircle2, ChevronDown, FileDown, FolderOpen, HardDriveDownload, ListChecks, RefreshCw, Square, Upload } from "lucide-react";
 import { cancelServerExport, getTaskHistory, openExportDirectory, TASK_HISTORY_PAGE_SIZE, type TaskHistoryPage, type TaskHistoryRecord } from "../lib/server-api";
 import { isActive, time } from "./ArchiveHealthPage";
+import { downloadWorkspaceFile, useRemoteWorkspace } from "../lib/remote-workspace";
 
 const kinds: Record<string, string> = { import: "归档导入", collection: "本机采集", collector_upload: "采集端上传", export: "归档导出", local_export: "本机导出", health_check: "归档校验" };
 const statuses: Record<string, string> = { queued: "等待执行", receiving: "接收中", running: "执行中", cancelling: "正在取消", completed: "已完成", failed: "未完成", cancelled: "已取消", unknown: "结果待核对" };
 
 export function TaskCenterPage({ token, superAdminEnabled }: { token: string; superAdminEnabled: boolean }) {
+  const remote = useRemoteWorkspace();
   const [page, setPage] = useState<TaskHistoryPage>();
   const [kind, setKind] = useState("");
   const [status, setStatus] = useState("");
@@ -60,7 +62,7 @@ export function TaskCenterPage({ token, superAdminEnabled }: { token: string; su
         <div className="operations-actions"><span className="operations-live"><i />自动更新</span><button className="secondary-button" onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={14} />刷新任务</button></div>
       </header>
       <div className="operations-filters">
-        <label>任务类型<select value={kind} onChange={(event) => { resetView(); setKind(event.target.value); setOffset(0); }}><option value="">全部类型</option>{Object.entries(kinds).map(([key, name]) => <option value={key} key={key}>{name}</option>)}</select></label>
+        <label>任务类型<select value={kind} onChange={(event) => { resetView(); setKind(event.target.value); setOffset(0); }}><option value="">全部类型</option>{Object.entries(kinds).filter(([key]) => !remote || (key !== "collection" && key !== "local_export")).map(([key, name]) => <option value={key} key={key}>{name}</option>)}</select></label>
         <label>任务状态<select value={status} onChange={(event) => { resetView(); setStatus(event.target.value); setOffset(0); }}><option value="">全部状态</option>{Object.entries(statuses).map(([key, name]) => <option value={key} key={key}>{name}</option>)}</select></label>
       </div>
       {error && <p role="alert" className="operations-warning">{error}</p>}
@@ -80,7 +82,8 @@ export function TaskCenterPage({ token, superAdminEnabled }: { token: string; su
                 <time className="task-row-time" dateTime={record.startedAt} title={time(record.startedAt)}>{time(record.startedAt, true)}</time>
                 <span className={"task-state task-state-" + record.status}>{statuses[record.status] ?? "状态未知"}</span>
                 <div className="task-row-actions">
-                  {canOpenOutput && <button className="operations-icon-button" aria-label="打开导出目录" title="打开导出目录" disabled={Boolean(acting)} onClick={() => void action(record.taskId, () => openExportDirectory(token))}><FolderOpen size={16} /></button>}
+                  {canOpenOutput && !remote && <button className="operations-icon-button" aria-label="打开导出目录" title="打开导出目录" disabled={Boolean(acting)} onClick={() => void action(record.taskId, () => openExportDirectory(token))}><FolderOpen size={16} /></button>}
+                  {remote && superAdminEnabled && record.kind === "export" && record.output && <button className="operations-icon-button" aria-label="下载导出文件" title="下载导出文件" disabled={Boolean(acting)} onClick={() => void action(record.taskId, () => downloadWorkspaceFile(token, "exports", record.taskId, record.output!.fileName))}><FileDown size={16} /></button>}
                   {superAdminEnabled && record.kind === "export" && isActive(record) && <button className="operations-icon-button" aria-label="取消导出" title="取消导出" disabled={Boolean(acting)} onClick={() => void action(record.taskId, () => cancelServerExport(token, record.taskId))}><Square size={14} /></button>}
                   <button className="operations-icon-button task-expand-button" aria-label={expanded ? "收起任务详情" : "展开任务详情"} aria-expanded={expanded} aria-controls={"task-detail-" + record.taskId} title={expanded ? "收起详情" : "任务详情"} onClick={() => setExpandedId(expanded ? undefined : record.taskId)}><ChevronDown size={17} /></button>
                 </div>

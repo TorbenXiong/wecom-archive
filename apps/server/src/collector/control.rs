@@ -5,11 +5,10 @@ use crate::{
     EnterpriseCollectorRecord, EnterpriseConfig, LocalCollectionPlanResponse, decode_hex,
     encode_hex,
 };
+use crate::{enterprise_crypto, secrets};
 use chrono::Local;
 use chrono::TimeDelta;
 use chrono::Utc;
-use source_windows::enterprise_crypto;
-use source_windows::secrets as dpapi_protect;
 use std::path::Path;
 
 pub(crate) fn collection_schedules_response(
@@ -151,8 +150,12 @@ pub(crate) fn collector_has_connected(collector: &EnterpriseCollectorRecord) -> 
 pub(crate) fn collector_desired_config(
     config: &EnterpriseConfig,
     collector: &EnterpriseCollectorRecord,
-) -> CollectorDesiredConfigResponse {
-    CollectorDesiredConfigResponse {
+) -> Result<CollectorDesiredConfigResponse, ApiError> {
+    let key = config
+        .encryption_key(&collector.key_id)
+        .filter(|key| !key.public.is_empty() && !key.protected.is_empty())
+        .ok_or_else(ApiError::store)?;
+    Ok(CollectorDesiredConfigResponse {
         collector_id: collector.collector_id.clone(),
         display_name: collector_display_name(collector),
         enabled: collector.enabled && collector.revoked_at.is_none(),
@@ -162,7 +165,7 @@ pub(crate) fn collector_desired_config(
         collection_notice: collector.collection_notice.clone(),
         upload_url: collector.upload_url.clone(),
         key_id: collector.key_id.clone(),
-        public_key_hex: config.public_key_hex.clone(),
+        public_key_hex: key.public.to_owned(),
         include_media: collector.include_media,
         data_redaction: collector.data_redaction,
         offline_export_enabled: collector.offline_export_enabled,
@@ -170,7 +173,7 @@ pub(crate) fn collector_desired_config(
         collector_log_level: collector.collector_log_level.clone(),
         schedule: collector.schedule.clone(),
         manual_collection_request_id: collector.manual_collection_request_id.clone(),
-    }
+    })
 }
 
 pub(crate) fn collector_control_payload(
@@ -193,7 +196,7 @@ pub(crate) fn signed_collector_control(
 ) -> Result<CollectorControlEnvelopeResponse, ApiError> {
     let expires_at = (Utc::now() + TimeDelta::minutes(15)).to_rfc3339();
     let payload = collector_control_payload(&desired, desired.config_revision, &expires_at)?;
-    let signing_private = dpapi_protect::unprotect(
+    let signing_private = secrets::unprotect(
         &decode_hex(&config.signing_private_key_protected_hex).map_err(|_| ApiError::store())?,
     )
     .map_err(|_| ApiError::store())?;

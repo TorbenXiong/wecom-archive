@@ -149,7 +149,7 @@ async fn execute_archive_export(
     };
     let archive_path = Arc::clone(&state.archive_path);
     let data_root = Arc::clone(&state.data_root);
-    let export_directory = data_root.join("exports").display().to_string();
+    let export_directory = export_directory_label(&data_root);
     let format = request.format;
     let scope = request.scope;
     let task_for_run = Arc::clone(&task);
@@ -319,7 +319,7 @@ pub(crate) async fn export_status(
         status: Some("completed".into()),
         export_id: output.export_id,
         file_name: output.file_name,
-        directory: state.data_root.join("exports").display().to_string(),
+        directory: export_directory_label(&state.data_root),
         message_count: output.message_count,
         media_count: output.media_count,
         missing_media_count: output.missing_media_count,
@@ -414,7 +414,7 @@ async fn create_local_export_work(
         config.include_files || config.include_images
     };
     let data_root = Arc::clone(&state.data_root);
-    let export_directory = data_root.join("exports").display().to_string();
+    let export_directory = export_directory_label(&data_root);
     let format = request.format;
     let data_redaction = request.data_redaction;
     let source_root = request.source_root;
@@ -558,6 +558,13 @@ async fn create_local_export_work(
         missing_media_count: result.1.missing_media_count,
         manifest_sha256: result.1.manifest_sha256,
     }))
+}
+
+fn export_directory_label(root: &Path) -> String {
+    if cfg!(target_os = "linux") {
+        return String::new();
+    }
+    root.join("exports").display().to_string()
 }
 
 pub(crate) async fn open_export_directory(

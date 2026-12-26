@@ -7,6 +7,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [使用指南](user-guide.md) | 本机导出、会话归档、定时采集、数据位置和日志 |
+| [Linux 服务端](../deploy/linux/README.md) | 独立部署、Windows 采集端模板、停服备份与恢复 |
 | [备份与恢复](backup-recovery.md) | 完整备份、校验、恢复和跨机限制 |
 | [本机采集说明](local-collection-fixes.md) | 数据发现、自定义目录、缓存和已知限制 |
 | [归档与任务管理](archive-operations.md) | 归档健康、完整性校验和任务历史 |

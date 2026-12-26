@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import type { ConversationSummary, MessageItem, ParticipantItem } from "../domain/types";
 import { conversationKindLabel } from "../domain/conversations";
 import { getMediaObjectUrl, openMediaFile, ServerApiError, supplementMedia, type MediaSupplementResult } from "../lib/server-api";
+import { useRemoteWorkspace } from "../lib/remote-workspace";
 import { ParticipantCard } from "./ParticipantCard";
 import { ImageAttachment } from "./ImageAttachment";
 import { VoiceAttachment } from "./VoiceAttachment";
@@ -423,6 +424,7 @@ function Attachment({ token, messageId, attachment, transcript, onMediaSupplemen
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const [confirmRun, setConfirmRun] = useState(false);
+  const remote = useRemoteWorkspace();
   const active = useRef(true);
   const fileInput = useRef<HTMLInputElement>(null);
   const uploadRequest = useRef<AbortController | undefined>(undefined);
@@ -441,7 +443,7 @@ function Attachment({ token, messageId, attachment, transcript, onMediaSupplemen
     setLoading(true);
     setError(undefined);
     try {
-      if (save) {
+      if (save || remote) {
         const url = objectUrl || await getMediaObjectUrl(token, attachment.contentHash);
         if (!active.current) { if (!objectUrl) URL.revokeObjectURL(url); return; }
         if (!objectUrl) setObjectUrl(url);
@@ -502,13 +504,13 @@ function Attachment({ token, messageId, attachment, transcript, onMediaSupplemen
   }
   const executable = /\.(exe|msi|msp|com|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|scr|hta|lnk|reg|cpl)$/i.test(attachment.name);
   return <div className="file-attachment">
-    <button className={`file-card${canSupplement ? " supplementable" : ""}${error ? " unavailable" : ""}`} type="button" onClick={() => canSupplement ? chooseSupplement() : executable ? setConfirmRun(true) : void open()} disabled={(!attachment.contentHash && !canSupplement) || loading} aria-busy={loading} aria-label={canSupplement ? uploadLabel : `打开附件 ${attachment.name}`} title={canSupplement ? "点击补传文件" : attachment.contentHash ? `打开 ${attachment.name}` : "未采集附件内容"}>
+    <button className={`file-card${canSupplement ? " supplementable" : ""}${error ? " unavailable" : ""}`} type="button" onClick={() => canSupplement ? chooseSupplement() : executable && !remote ? setConfirmRun(true) : void open()} disabled={(!attachment.contentHash && !canSupplement) || loading} aria-busy={loading} aria-label={canSupplement ? uploadLabel : `${remote ? "下载" : "打开"}附件 ${attachment.name}`} title={canSupplement ? "点击补传文件" : attachment.contentHash ? `${remote ? "下载" : "打开"} ${attachment.name}` : "未采集附件内容"}>
       <span className="file-icon"><FileText size={20} /></span>
       <span><strong>{attachment.name}</strong><small>{canSupplement ? loading ? "正在上传…" : "点击补传文件" : loading ? "正在处理…" : attachment.meta}</small></span>
-      {canSupplement ? <Upload size={17} /> : <ExternalLink size={17} />}
+      {canSupplement ? <Upload size={17} /> : remote ? <Download size={17} /> : <ExternalLink size={17} />}
     </button>
     {attachment.contentHash
-      ? <button className="attachment-save" type="button" disabled={loading} onClick={() => void open(true)} aria-label={`保存附件 ${attachment.name}`}><Download size={13} />保存附件</button>
+      ? !remote && <button className="attachment-save" type="button" disabled={loading} onClick={() => void open(true)} aria-label={`保存附件 ${attachment.name}`}><Download size={13} />保存附件</button>
       : !canSupplement && <p className="attachment-status" role="status">未采集附件内容。请在企业微信中下载源文件，再使用“包含全内容”重新采集。</p>}
     {supplementInput}
     {error && <p className="attachment-status" role="alert">{error}</p>}

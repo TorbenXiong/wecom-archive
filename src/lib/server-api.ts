@@ -8,6 +8,7 @@ export interface ServerArchiveSummary {
   media_count: number;
   revision: number;
   local_collection_available: boolean;
+  standalone?: boolean;
 }
 
 export interface ArchiveUpdate {
@@ -273,11 +274,12 @@ export interface CollectorPlan {
 }
 
 export interface CollectorResult {
+  collectorId: string;
   fileName: string;
   directory: string;
   organizationId: string;
   keyId: string;
-  artifact: string;
+  artifact?: string;
   executableGenerated: boolean;
 }
 
@@ -413,6 +415,23 @@ export function getServerHealth(signal?: AbortSignal): Promise<ServerHealth> {
   return fetch("/api/v1/health", { signal }).then(async (response) => {
     if (!response.ok) throw new Error("无法读取服务端状态。");
     return await response.json() as ServerHealth;
+  });
+}
+
+export interface ServerUpdate {
+  phase: "unmanaged" | "idle" | "checking" | "available" | "latest" | "downloading" | "draining"
+    | "completed" | "rolledBack" | "stopFailed" | "checkFailed" | "downloadFailed" | "backupFailed";
+  version?: string;
+  confirmation?: string;
+}
+
+export function serverUpdate(token: string, command?: { action: "check" } | { action: "install"; version: string; confirmation: string }) {
+  return request<ServerUpdate>("/api/v1/server-update", token, {
+    method: command ? "POST" : "GET",
+    headers: command ? { "Content-Type": "application/json" } : {},
+    body: command ? JSON.stringify(command) : undefined,
+    cache: "no-store",
+    signal: AbortSignal.timeout(8000),
   });
 }
 

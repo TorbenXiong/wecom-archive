@@ -131,7 +131,13 @@ fn start_desktop_server_inner(
                 .enable_all()
                 .build()
                 .map_err(|_| "无法初始化本机服务运行时。".to_owned())?;
-            runtime.block_on(serve(prepared, shutdown_receiver, Some(ready_sender)))
+            runtime.block_on(serve(
+                prepared,
+                async move {
+                    let _ = tokio::task::spawn_blocking(move || shutdown_receiver.recv()).await;
+                },
+                Some(ready_sender),
+            ))
         })
         .map_err(|_| "无法创建本机服务线程。".to_owned())?;
 
@@ -153,6 +159,73 @@ fn start_desktop_server_inner(
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn serve_linux() -> Result<(), String> {
+    use tokio::signal::unix::{SignalKind, signal};
+    if std::env::var_os(DATA_ROOT_ENV).is_none_or(|path| !Path::new(&path).is_absolute()) {
+        return Err("请设置 WECOM_ARCHIVE_SERVER_DATA 为独立数据目录的绝对路径。".into());
+    }
+    if std::env::var_os(LISTEN_ENV).is_some()
+        && std::env::var(LISTEN_ENV)
+            .ok()
+            .and_then(|value| value.parse::<SocketAddr>().ok())
+            .is_none()
+    {
+        return Err("服务监听地址无效。".into());
+    }
+    let template = find_collector_template();
+    if std::env::var_os("WECOM_ARCHIVE_COLLECTOR_TEMPLATE").is_some() && template.is_none() {
+        return Err("采集端模板无效，请核对 Windows x64 程序、版本及 SHA-256。".into());
+    }
+    let prepared = prepare_server(template, None)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "无法初始化服务运行时。")?;
+    let result = runtime.block_on(async move {
+        let mut stop = signal(SignalKind::terminate()).map_err(|_| "无法监听终止信号。")?;
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| "无法监听中断信号。")?;
+        let mut upgrade = signal(SignalKind::user_defined1()).map_err(|_| "无法监听升级信号。")?;
+        let managed = std::env::var_os(crate::server_update::SOCKET).is_some();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let state = prepared.state.clone();
+        let server = serve(
+            prepared,
+            async move {
+                let _ = receiver.await;
+            },
+            None,
+        );
+        tokio::pin!(server);
+        let draining = tokio::select! {
+            result = &mut server => return result,
+            _ = stop.recv() => false,
+            _ = interrupt.recv() => false,
+            _ = upgrade.recv(), if managed => true,
+        };
+        let _ = sender.send(());
+        // Release outstanding archive revision watches before draining requests.
+        state.archive_update.send_modify(|_| {});
+        if draining {
+            // Never put a time limit on a user-requested upgrade while a transfer is active.
+            tokio::select! {
+                result = &mut server => return result,
+                _ = stop.recv() => (),
+                _ = interrupt.recv() => (),
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(45), &mut server).await {
+            Ok(result) => result,
+            Err(_) => {
+                let _ = flush_heartbeats(&state);
+                Err("服务停止超时，请在下次启动后核对未完成任务。".into())
+            }
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    result
+}
+
 fn prepare_server(
     collector_template: Option<PathBuf>,
     local_collector: Option<LocalCollector>,
@@ -160,6 +233,24 @@ fn prepare_server(
     let data_root = std::env::var_os(DATA_ROOT_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(default_data_root);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&data_root)
+            .map_err(|_| "无法创建服务端数据目录。")?;
+        let meta = std::fs::symlink_metadata(&data_root).map_err(|_| "无法读取数据目录。")?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+            return Err("服务端数据目录应为仅当前用户可访问的独立目录（0700）。".into());
+        }
+        if data_root.join("access-token.dpapi").exists() {
+            return Err("Windows 数据目录须先完成迁移，请勿直接用作 Linux 服务目录。".into());
+        }
+        crate::secrets::master_key()?;
+    }
+    #[cfg(not(target_os = "linux"))]
     std::fs::create_dir_all(&data_root)
         .map_err(|error| format!("服务端数据目录不可用（{}），请检查目录权限。", error.kind()))?;
     let data_lock = crate::maintenance::lock_data_root(&data_root)?;
@@ -168,20 +259,28 @@ fn prepare_server(
         .try_exists()
         .map_err(|_| "无法检查恢复状态。")?
     {
+        if cfg!(target_os = "linux") {
+            return Err("恢复尚未确认，请核对后使用 activate 确认恢复。".into());
+        }
         return Err("恢复尚未确认，请打开备份与恢复窗口完成检查。".into());
     }
     diagnostics::init(&data_root);
     diagnostics::write("server_prepare_started", "");
     let enterprise_config = load_enterprise_config(&data_root)?;
+    #[cfg(target_os = "linux")]
+    crate::maintenance::validate_private_keys(&enterprise_config)?;
     let access_token_path = data_root.join(ACCESS_TOKEN_FILE);
     let token = load_or_generate_access_token(&access_token_path)
-        .map_err(|_| "服务端访问令牌不可用，已停止启动。请检查目录权限、当前 Windows 用户，或按备份恢复说明恢复 access-token.dpapi。".to_owned())?;
+        .map_err(|_| "服务端访问令牌不可用，请检查凭据文件、目录权限或从备份恢复。".to_owned())?;
     diagnostics::set_level(&enterprise_config.server_log_level);
     let (address, automatic_remote) = std::env::var(LISTEN_ENV)
         .ok()
         .and_then(|value| value.parse().ok())
         .map(|address| (address, false))
         .or_else(|| {
+            if cfg!(target_os = "linux") {
+                return None;
+            }
             configured_private_listen_address(&enterprise_config.upload_url)
                 .map(|address| (address, true))
         })
@@ -215,6 +314,11 @@ fn prepare_server(
     let archive_path = Arc::new(data_root.join("archive.db"));
     let initial_revision = open_archive_for_startup(&archive_path)?;
     let (archive_update, _) = watch::channel(initial_revision);
+    let task_history = crate::task_history::TaskHistory::open(&data_root)
+        .map_err(|_| "任务历史不可读或损坏，已停止启动，请检查备份。".to_owned())?;
+    let collector_uploads = task_history
+        .restore_uploads()
+        .map_err(|_| "上传记录冲突，已停止启动，请检查备份。".to_owned())?;
     let state = AppState {
         _data_lock: Some(Arc::new(data_lock)),
         data_root: Arc::new(data_root.clone()),
@@ -237,10 +341,9 @@ fn prepare_server(
         export_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         import_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         tasks: Arc::new(Mutex::new(Default::default())),
-        task_history: crate::task_history::TaskHistory::open(&data_root)
-            .map_err(|_| "任务历史不可读或损坏，已停止启动，请通过维护窗口检查备份。".to_owned())?,
+        task_history,
         health_check_running: Arc::new(AtomicBool::new(false)),
-        collector_uploads: Arc::new(Mutex::new(Default::default())),
+        collector_uploads: Arc::new(Mutex::new(collector_uploads)),
     };
 
     let app = Router::new()
@@ -275,18 +378,9 @@ fn prepare_server(
         )
         .route("/api/v1/imports/json", post(import_json))
         .route("/api/v1/imports/enterprise", post(import_enterprise))
-        .route("/api/v1/collections/local", post(collect_local))
-        .route(
-            "/api/v1/collections/local/progress",
-            get(local_collection_progress),
-        )
         .route(
             "/api/v1/collection-schedules",
-            get(get_collection_schedules).post(create_local_collection_plan),
-        )
-        .route(
-            "/api/v1/collection-schedules/{plan_id}",
-            axum::routing::put(update_local_collection_plan).delete(delete_local_collection_plan),
+            get(get_collection_schedules),
         )
         .route("/api/v1/server/access-token", post(update_access_token))
         .route(
@@ -323,10 +417,6 @@ fn prepare_server(
             "/api/v1/collectors/{collector_id}/collect",
             post(request_collector_collection),
         )
-        .route(
-            "/api/v1/enterprise/collectors/open-directory",
-            post(open_collector_directory),
-        )
         .route("/api/v1/archive/summary", get(archive_summary))
         .route("/api/v1/archive/updates", get(archive_updates))
         .route("/api/v1/archive/collected-users", get(collected_users))
@@ -336,7 +426,6 @@ fn prepare_server(
             get(list_conversation_participants),
         )
         .route("/api/v1/media/{content_hash}", get(get_media))
-        .route("/api/v1/media/{content_hash}/open", post(open_media))
         .route(
             "/api/v1/messages/{stable_message_id}/media/{ordinal}/supplement",
             post(supplement_media),
@@ -356,19 +445,59 @@ fn prepare_server(
             "/api/v1/exports/start",
             post(start_export_job).layer(DefaultBodyLimit::max(EXPORT_REQUEST_LIMIT)),
         )
-        .route(
-            "/api/v1/exports/local",
-            post(create_local_export).layer(DefaultBodyLimit::max(64 * 1024)),
-        )
-        .route(
-            "/api/v1/exports/open-directory",
-            post(open_export_directory),
-        )
         .route("/api/v1/exports/{export_id}", get(export_status))
-        .route("/api/v1/exports/{export_id}/cancel", post(cancel_export))
-        .layer(DefaultBodyLimit::disable())
-        .with_state(state.clone())
-        .fallback(embedded_web);
+        .route("/api/v1/exports/{export_id}/cancel", post(cancel_export));
+    let app = if cfg!(target_os = "linux") {
+        app
+    } else {
+        app.route("/api/v1/collections/local", post(collect_local))
+            .route(
+                "/api/v1/collections/local/progress",
+                get(local_collection_progress),
+            )
+            .route(
+                "/api/v1/collection-schedules",
+                post(create_local_collection_plan),
+            )
+            .route(
+                "/api/v1/collection-schedules/{plan_id}",
+                axum::routing::put(update_local_collection_plan)
+                    .delete(delete_local_collection_plan),
+            )
+            .route(
+                "/api/v1/enterprise/collectors/open-directory",
+                post(open_collector_directory),
+            )
+            .route("/api/v1/media/{content_hash}/open", post(open_media))
+            .route(
+                "/api/v1/exports/local",
+                post(create_local_export).layer(DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/api/v1/exports/open-directory",
+                post(open_export_directory),
+            )
+    };
+    let app = app.layer(DefaultBodyLimit::disable());
+    #[cfg(target_os = "linux")]
+    let app = app
+        .route(
+            "/api/v1/exports/{task_id}/download",
+            get(crate::download::export),
+        )
+        .route(
+            "/api/v1/collectors/{collector_id}/download",
+            get(crate::download::collector),
+        )
+        .route(
+            "/api/v1/server-update",
+            get(crate::server_update::status)
+                .post(crate::server_update::request)
+                .layer(DefaultBodyLimit::max(1024)),
+        );
+    let app = app.with_state(state.clone()).fallback(embedded_web);
+    #[cfg(target_os = "linux")]
+    let app = crate::server_update::guard_trial(app);
 
     Ok(PreparedServer {
         address,
@@ -407,7 +536,7 @@ fn open_archive_for_startup(path: &Path) -> Result<u64, String> {
 
 async fn serve(
     prepared: PreparedServer,
-    shutdown_receiver: std::sync::mpsc::Receiver<()>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ready_sender: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
 ) -> Result<(), String> {
     let listener = match tokio::net::TcpListener::bind(prepared.address).await {
@@ -429,19 +558,54 @@ async fn serve(
         let _ = sender.send(Ok(()));
     }
     diagnostics::write("server_ready", &format!("port={}", prepared.address.port()));
-    let scheduler = tokio::spawn(run_local_collection_scheduler(prepared.state.clone()));
-    axum::serve(
+    let state = prepared.state;
+    let scheduler = state
+        .local_collector
+        .as_ref()
+        .map(|_| tokio::spawn(run_local_collection_scheduler(state.clone())));
+    let writer_state = state.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let next = writer_state.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || flush_heartbeats(&next)).await,
+                Ok(Ok(()))
+            ) {
+                diagnostics::write("heartbeat_save_failed", "code=ARCHIVE_STORE_FAILED");
+            }
+        }
+    });
+    let result = axum::serve(
         listener,
         prepared
             .router
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        let _ = tokio::task::spawn_blocking(move || shutdown_receiver.recv()).await;
-    })
+    .with_graceful_shutdown(shutdown)
     .await
-    .map_err(|_| "本机归档服务异常退出。".to_owned())?;
-    scheduler.abort();
+    .map_err(|_| "归档服务异常退出。".to_owned());
+    if let Some(scheduler) = scheduler {
+        scheduler.abort();
+    }
+    #[cfg(target_os = "linux")]
+    while state.task_history.has_active_tasks()? {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    writer.abort();
+    flush_heartbeats(&state).map_err(|_| "未能保存最近的心跳状态。".to_owned())?;
     diagnostics::write("server_shutdown", "");
+    result
+}
+
+pub(crate) fn flush_heartbeats(state: &AppState) -> Result<(), crate::ApiError> {
+    let mut config = state
+        .enterprise_config
+        .lock()
+        .map_err(|_| crate::ApiError::store())?;
+    if config.heartbeat_pending {
+        crate::persist_enterprise_config(&state.data_root, &config)?;
+        config.heartbeat_pending = false;
+    }
     Ok(())
 }

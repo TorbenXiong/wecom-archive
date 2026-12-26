@@ -2,14 +2,13 @@ use crate::{
     ApiError, DEFAULT_COLLECTION_NOTICE, DEFAULT_SERVER_URL, ENTERPRISE_CONFIG_FILE,
     EnterpriseConfigResponse, LEGACY_COLLECTION_NOTICE, LocalCollectionPlan, encode_hex,
 };
+use crate::{enterprise_crypto, secrets};
 use chrono::Local;
 use chrono::NaiveTime;
 use chrono::TimeDelta;
 use chrono::Utc;
 use serde::Deserialize;
 use serde::Serialize;
-use source_windows::enterprise_crypto;
-use source_windows::secrets as dpapi_protect;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -20,6 +19,8 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct EnterpriseConfig {
+    #[serde(skip)]
+    pub(super) heartbeat_pending: bool,
     pub(super) organization_id: String,
     pub(super) organization_name: String,
     pub(super) collection_notice: String,
@@ -180,6 +181,8 @@ pub(super) struct EnterpriseCollectorRecord {
     pub(super) created_at: String,
     #[serde(default)]
     pub(super) file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) executable_sha256: Option<String>,
     #[serde(default)]
     pub(super) organization_name: String,
     #[serde(default)]
@@ -256,6 +259,11 @@ pub(super) fn load_enterprise_config(root: &Path) -> Result<EnterpriseConfig, St
                     return Err("已有配置副本或采集端，但主配置缺失，已停止启动。请按备份恢复说明恢复 enterprise-config.json。".into());
                 }
             }
+            #[cfg(target_os = "linux")]
+            if root.join("archive.db").try_exists().map_err(|_| "无法检查归档状态。")?
+                || root.join(crate::ACCESS_TOKEN_FILE).try_exists().map_err(|_| "无法检查凭据状态。")? {
+                return Err("已有归档或凭据，服务端配置缺失，请从备份恢复。".into());
+            }
             // Older local-only installations did not persist the default
             // enterprise configuration. archive.db alone is not proof of loss.
             let config = new_enterprise_config();
@@ -309,10 +317,10 @@ pub(super) fn new_enterprise_config() -> EnterpriseConfig {
         signing_private_key_protected_hex,
     ) = enterprise_crypto::generate_rsa_key_pair()
         .and_then(|(public_key, private_key)| {
-            dpapi_protect::protect(&private_key).and_then(|protected| {
+            secrets::protect(&private_key).and_then(|protected| {
                 enterprise_crypto::generate_rsa_key_pair().and_then(
                     |(signing_public, signing_private)| {
-                        dpapi_protect::protect(&signing_private).map(|signing_protected| {
+                        secrets::protect(&signing_private).map(|signing_protected| {
                             (
                                 encode_hex(&public_key),
                                 encode_hex(&protected),
@@ -326,6 +334,7 @@ pub(super) fn new_enterprise_config() -> EnterpriseConfig {
         })
         .unwrap_or_default();
     EnterpriseConfig {
+        heartbeat_pending: false,
         organization_id: Uuid::new_v4().to_string(),
         organization_name: String::new(),
         collection_notice: DEFAULT_COLLECTION_NOTICE.into(),
@@ -455,6 +464,40 @@ pub(super) fn persist_enterprise_config(
     source_windows::atomic_file::write(&path, &bytes).map_err(|_| ApiError::store())
 }
 
+pub(crate) struct EncryptionKey<'a> {
+    pub public: &'a str,
+    pub protected: &'a str,
+}
+
+impl EnterpriseConfig {
+    pub(crate) fn encryption_key(&self, id: &str) -> Option<EncryptionKey<'_>> {
+        // Older installations may hold the pair on the device record.
+        if let Some(device) = self
+            .collectors
+            .iter()
+            .find(|c| c.key_id == id && !c.private_key_protected_hex.is_empty())
+        {
+            return Some(EncryptionKey {
+                public: &device.public_key_hex,
+                protected: &device.private_key_protected_hex,
+            });
+        }
+        if id == self.key_id {
+            return Some(EncryptionKey {
+                public: &self.public_key_hex,
+                protected: &self.private_key_protected_hex,
+            });
+        }
+        self.key_history
+            .iter()
+            .find(|key| key.key_id == id)
+            .map(|key| EncryptionKey {
+                public: &key.public_key_hex,
+                protected: &key.private_key_protected_hex,
+            })
+    }
+}
+
 pub(super) fn discard_unused_historical_keys(config: &mut EnterpriseConfig) -> bool {
     let used_key_ids: Vec<String> = config
         .collectors
@@ -489,7 +532,7 @@ pub(super) fn preserve_current_key_if_used(config: &mut EnterpriseConfig) {
 pub(super) fn load_or_generate_access_token(path: &Path) -> Result<Zeroizing<String>, String> {
     match std::fs::read(path) {
         Ok(protected) => {
-            let token = dpapi_protect::unprotect(&protected)?;
+            let token = secrets::unprotect(&protected)?;
             let token = String::from_utf8(token).map_err(|_| "access token file is invalid")?;
             if token.len() < 24 {
                 return Err("access token is too short".into());
@@ -498,7 +541,7 @@ pub(super) fn load_or_generate_access_token(path: &Path) -> Result<Zeroizing<Str
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let archive = path.with_file_name("archive.db");
-            let partial = path.with_extension("dpapi.partial");
+            let partial = path.with_file_name(format!("{}.partial", crate::ACCESS_TOKEN_FILE));
             for existing in [archive, partial] {
                 if existing
                     .try_exists()
@@ -510,6 +553,9 @@ pub(super) fn load_or_generate_access_token(path: &Path) -> Result<Zeroizing<Str
         }
         Err(_) => return Err("access token file is unavailable".into()),
     }
+    #[cfg(all(target_os = "linux", not(test)))]
+    let token = secrets::initial_token()?;
+    #[cfg(any(not(target_os = "linux"), test))]
     let token = random_access_token();
     persist_access_token(path, token.as_bytes())?;
     Ok(Zeroizing::new(token))
@@ -531,7 +577,7 @@ pub(super) fn persist_access_token(path: &Path, token: &[u8]) -> Result<(), Stri
     if token.len() < 24 {
         return Err("access token is too short".into());
     }
-    let protected = dpapi_protect::protect(token)?;
+    let protected = secrets::protect(token)?;
     source_windows::atomic_file::write(path, &protected)
         .map_err(|_| "access token publish failed".to_owned())
 }

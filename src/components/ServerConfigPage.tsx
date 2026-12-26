@@ -1,4 +1,4 @@
-import { Download, FolderOpen, ListTree, RefreshCw, RotateCcw, Save, SlidersHorizontal } from "lucide-react";
+import { Download, FolderOpen, ListTree, LoaderCircle, RefreshCw, RotateCcw, Save, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
   generateEnterpriseCollector,
@@ -9,12 +9,25 @@ import {
   updateEnterpriseConfig,
   updateServerAccessToken,
 } from "../lib/server-api";
-import type { CollectionSchedule } from "../lib/server-api";
+import type { CollectionSchedule, CollectorResult } from "../lib/server-api";
 import { CollectionScheduleFields, DEFAULT_COLLECTION_SCHEDULE } from "./CollectionScheduleFields";
 import { CollectionSchedulePage } from "./CollectionSchedulePage";
 import { Toast } from "./Overlays";
+import { downloadWorkspaceFile, useRemoteWorkspace, type DownloadProgress } from "../lib/remote-workspace";
 
 const DEFAULT_ORGANIZATION_NAME = "本企业";
+type CollectorFile = Pick<CollectorResult, "collectorId" | "fileName">;
+
+function CollectorDownloadProgress({ received, total }: DownloadProgress) {
+  const percent = total ? Math.min(100, Math.floor(received * 100 / total)) : undefined;
+  const mib = (bytes: number) => (bytes / 1024 / 1024).toFixed(1);
+  return <div className="collector-download-progress">
+    <span>正在下载{percent !== undefined && ` ${percent}%`}</span>
+    <small>{mib(received)}{total && ` / ${mib(total)}`} MiB</small>
+    <progress aria-label="采集端下载进度" max={100} value={percent} />
+  </div>;
+}
+
 interface ServerConfigPageProps {
   token: string;
   onTokenChanged: (token: string) => void;
@@ -32,7 +45,7 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
   const [tokenDraft, setTokenDraft] = useState(token);
   const [includeMedia, setIncludeMedia] = useState(false);
   const [dataRedaction, setDataRedaction] = useState(true);
-  const [loadedToken, setLoadedToken] = useState<string>();
+  const [draftOwner, setDraftOwner] = useState<{ token: string; key: string }>();
   const [offlineExportEnabled, setOfflineExportEnabled] = useState(false);
   const [hiddenModeEnabled, setHiddenModeEnabled] = useState(false);
   const [collectorLoggingEnabled, setCollectorLoggingEnabled] = useState(false);
@@ -41,6 +54,9 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
   const [statusTone, setStatusTone] = useState<"success" | "error">("success");
   const [busy, setBusy] = useState(false);
   const [collectorDirectoryReady, setCollectorDirectoryReady] = useState(false);
+  const remote = useRemoteWorkspace();
+  const [generated, setGenerated] = useState<CollectorFile>();
+  const [transfer, setTransfer] = useState<"generating" | DownloadProgress>();
 
   useEffect(() => {
     let cancelled = false;
@@ -48,7 +64,7 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
       .then((config) => {
         if (cancelled) return;
         setOrganizationName(config.organizationName || DEFAULT_ORGANIZATION_NAME);
-        setUploadUrl(config.uploadUrl || "http://127.0.0.1:9812");
+        setUploadUrl(remote && !config.configured ? window.location.origin : config.uploadUrl || "http://127.0.0.1:9812");
         setKeyId(config.keyId);
         setKeyDraft(config.keyId);
         setIncludeMedia(config.includeMedia ?? false);
@@ -57,8 +73,10 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
         setHiddenModeEnabled(config.hiddenModeEnabled ?? false);
         setCollectorLoggingEnabled(config.collectorLogLevel != null && config.collectorLogLevel !== "off");
         setCollectorSchedule(config.collectorSchedule ?? DEFAULT_COLLECTION_SCHEDULE);
+        const draftKey = `collector-config-draft:${config.organizationId}`;
         try {
-          const draft = JSON.parse(sessionStorage.getItem(`collector-config-draft:${token}`) || "null");
+          sessionStorage.removeItem(`collector-config-draft:${token}`);
+          const draft = JSON.parse(sessionStorage.getItem(draftKey) || "null");
           if (draft && typeof draft === "object") {
             if (typeof draft.organizationName === "string") setOrganizationName(draft.organizationName);
             if (typeof draft.uploadUrl === "string") setUploadUrl(draft.uploadUrl);
@@ -70,18 +88,18 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
             if (draft.collectorSchedule) setCollectorSchedule(draft.collectorSchedule);
           }
         } catch { /* Ignore an invalid navigation draft and use the server config. */ }
-        setLoadedToken(token);
+        setDraftOwner({ token, key: draftKey });
       })
       .catch(() => { if (!cancelled) showStatus("无法读取采集端配置。", "error"); });
     return () => { cancelled = true; };
-  }, [token]);
+  }, [token, remote]);
 
   useEffect(() => {
-    if (loadedToken !== token) return;
+    if (draftOwner?.token !== token) return;
     try {
-      sessionStorage.setItem(`collector-config-draft:${token}`, JSON.stringify({ organizationName, uploadUrl, includeMedia, dataRedaction, offlineExportEnabled, hiddenModeEnabled, collectorLogLevel: collectorLoggingEnabled ? "normal" : "off", collectorSchedule }));
+      sessionStorage.setItem(draftOwner.key, JSON.stringify({ organizationName, uploadUrl, includeMedia, dataRedaction, offlineExportEnabled, hiddenModeEnabled, collectorLogLevel: collectorLoggingEnabled ? "normal" : "off", collectorSchedule }));
     } catch { /* Draft persistence is best effort. */ }
-  }, [loadedToken, token, organizationName, uploadUrl, includeMedia, dataRedaction, offlineExportEnabled, hiddenModeEnabled, collectorLoggingEnabled, collectorSchedule]);
+  }, [draftOwner, token, organizationName, uploadUrl, includeMedia, dataRedaction, offlineExportEnabled, hiddenModeEnabled, collectorLoggingEnabled, collectorSchedule]);
 
   useEffect(() => {
     setTokenDraft(token);
@@ -101,6 +119,7 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
     } catch (error) {
       showStatus(error instanceof Error ? error.message : "操作失败，请稍后重试。", "error");
     } finally {
+      setTransfer(undefined);
       setBusy(false);
     }
   };
@@ -124,7 +143,18 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
     showStatus("加密密钥已更新；新生成的采集端会使用该密钥。");
   });
 
+  const downloadCollector = async ({ collectorId, fileName }: CollectorFile) => {
+    setTransfer({ received: 0 });
+    try {
+      await downloadWorkspaceFile(token, "collectors", collectorId, fileName, setTransfer);
+      showStatus("采集端已交给浏览器保存。");
+    } catch {
+      showStatus("采集端已生成，下载失败。请点击“重新下载”。", "error");
+    }
+  };
+
   const generateCollector = () => run(async () => {
+    setTransfer("generating");
     const config = await updateEnterpriseConfig(token, {
       organizationName: organizationName || DEFAULT_ORGANIZATION_NAME,
       uploadUrl,
@@ -139,6 +169,12 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
     setKeyId(config.keyId);
     setKeyDraft(config.keyId);
     const result = await generateEnterpriseCollector(token);
+    if (remote) {
+      if (!result.executableGenerated) throw new Error("无法生成采集端，请检查服务端的 Windows 模板配置。");
+      setGenerated({ collectorId: result.collectorId, fileName: result.fileName });
+      await downloadCollector(result);
+      return;
+    }
     setCollectorDirectoryReady(result.executableGenerated);
     showStatus(result.executableGenerated ? `采集端已生成：${result.fileName}` : "密钥已保存，但未能生成采集端文件。");
   });
@@ -202,7 +238,7 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
               </div>
             </div>
             <div className="collector-config-field">
-              <div className="collector-config-label"><label htmlFor="access-token" title="用于验证浏览器和本机 API 请求，不参与数据加解密。">访问令牌：</label></div>
+              <div className="collector-config-label"><label htmlFor="access-token" title="用于验证浏览器和 API 请求，不参与数据加解密。">访问令牌：</label></div>
               <div className="config-value-row">
                 <input id="access-token" className="code-input" value={tokenDraft} onChange={(event) => setTokenDraft(event.target.value)} placeholder="至少 24 个字符" autoComplete="off" />
                 {tokenChanged && <button className="config-icon-button" type="button" aria-label="还原服务端访问令牌" title="还原当前令牌" onClick={() => setTokenDraft(token)} disabled={busy}><RotateCcw size={16} /></button>}
@@ -215,7 +251,7 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
           <div className="collector-security-panel">
             <div className="collector-security-grid">
               <div className="collector-config-field">
-                <div className="collector-config-label"><label htmlFor="enterprise-key" title="用于采集端加密和服务端解密，实际私钥由服务端 DPAPI 保护。">加密密钥：</label></div>
+                <div className="collector-config-label"><label htmlFor="enterprise-key" title="采集端使用公钥加密，服务端使用私钥解密。">加密密钥：</label></div>
                 <div className="config-value-row">
                   <input id="enterprise-key" className="code-input" value={keyDraft} onChange={(event) => setKeyDraft(event.target.value)} placeholder="至少 24 个字符" autoComplete="off" />
                   {keyChanged && <button className="config-icon-button" type="button" aria-label="还原加密密钥" title="还原当前密钥" onClick={() => setKeyDraft(keyId)} disabled={busy}><RotateCcw size={16} /></button>}
@@ -235,8 +271,13 @@ export function ServerConfigPage({ token, onTokenChanged, localCollectionAvailab
           <div className="collector-continuous-row"><strong>采集计划</strong><CollectionScheduleFields idPrefix="collector-default-schedule" schedule={collectorSchedule} onChange={setCollectorSchedule} disabled={busy} /></div>
 
           <footer className="collector-generate-row">
-            <button className="secondary-button collector-directory-button" type="button" onClick={openCollectorDirectory} disabled={busy}><FolderOpen size={16} />采集端目录</button>
-            <button className="primary-button collector-generate-button" type="button" onClick={generateCollector} disabled={busy}><Download size={16} />生成采集端</button>
+            {!remote && <button className="secondary-button collector-directory-button" type="button" onClick={openCollectorDirectory} disabled={busy}><FolderOpen size={16} />采集端目录</button>}
+            {remote && generated && !transfer && <button className="secondary-button" type="button" onClick={() => void run(() => downloadCollector(generated))} disabled={busy}><Download size={16} />重新下载</button>}
+            {transfer && transfer !== "generating" && <CollectorDownloadProgress {...transfer} />}
+            <button className="primary-button collector-generate-button" type="button" onClick={generateCollector} disabled={busy} aria-busy={!!transfer}>
+              {transfer ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}
+              {transfer === "generating" ? "正在生成…" : "生成采集端"}
+            </button>
           </footer>
         </section>
       </div>}

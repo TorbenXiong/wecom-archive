@@ -71,6 +71,51 @@ fn heartbeat_request() -> CollectorHeartbeatRequest {
     .unwrap()
 }
 
+#[tokio::test]
+async fn idle_heartbeats_are_coalesced_and_control_acknowledgements_are_durable() {
+    let directory = TestDirectory::new();
+    let state = configured_state(&directory);
+    let path = directory.0.join(ENTERPRISE_CONFIG_FILE);
+    let original = std::fs::read(&path).unwrap();
+    let pulse = |body| {
+        collector_heartbeat(
+            State(state.clone()),
+            AxumPath(COLLECTOR_ID.into()),
+            ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 12345))),
+            device_headers(DEVICE_TOKEN),
+            Json(body),
+        )
+    };
+    for _ in 0..5 {
+        let mut request = heartbeat_request();
+        request.last_manual_collection_request_id = None;
+        request.last_success_at = None;
+        request.current_config_revision = Some(3);
+        let _ = pulse(request).await.unwrap();
+    }
+    assert!(
+        state.enterprise_config.lock().unwrap().collectors[0]
+            .last_seen_at
+            .is_some()
+    );
+    assert!(std::fs::read(&path).unwrap() == original);
+    let backup = path.with_extension("json.bak");
+    std::fs::remove_file(&backup).unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    assert!(crate::runtime::flush_heartbeats(&state).is_err());
+    assert!(state.enterprise_config.lock().unwrap().heartbeat_pending);
+    std::fs::remove_dir(&backup).unwrap();
+    crate::runtime::flush_heartbeats(&state).unwrap();
+    assert!(!state.enterprise_config.lock().unwrap().heartbeat_pending);
+    let saved = load_enterprise_config(&directory.0).unwrap();
+    assert!(saved.collectors[0].last_seen_at.is_some());
+    assert!(saved.collectors[0].manual_collection_request_id.is_some());
+    let _ = pulse(heartbeat_request()).await.unwrap();
+    let saved = load_enterprise_config(&directory.0).unwrap();
+    assert!(saved.collectors[0].manual_collection_request_id.is_none());
+    assert_eq!(saved.collectors[0].config_revision, 4);
+}
+
 #[cfg(windows)]
 fn lock_config(directory: &TestDirectory) -> std::fs::File {
     use std::os::windows::fs::OpenOptionsExt;

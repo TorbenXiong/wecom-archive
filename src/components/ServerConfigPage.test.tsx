@@ -8,10 +8,11 @@ afterEach(() => {
 });
 
 it("loads server redaction defaults before persisting a draft", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ keyId: "test-key", dataRedaction: true })));
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ organizationId: "test-org", keyId: "test-key", dataRedaction: true })));
   render(<ServerConfigPage token="test-token" onTokenChanged={vi.fn()} />);
+  expect(sessionStorage.getItem("collector-config-draft:test-org")).toBeNull();
+  await waitFor(() => expect(JSON.parse(sessionStorage.getItem("collector-config-draft:test-org") || "null")?.dataRedaction).toBe(true));
   expect(sessionStorage.getItem("collector-config-draft:test-token")).toBeNull();
-  await waitFor(() => expect(JSON.parse(sessionStorage.getItem("collector-config-draft:test-token") || "null")?.dataRedaction).toBe(true));
   fireEvent.click(screen.getByRole("button", { name: "生成默认配置" }));
   expect(screen.getByRole("checkbox", { name: "数据脱敏" })).toBeChecked();
   const collectorLogging = screen.getByRole("checkbox", { name: "开启采集端日志" });
@@ -24,10 +25,10 @@ it("loads server redaction defaults before persisting a draft", async () => {
 });
 
 it("restores an existing navigation draft without overwriting it on mount", async () => {
-  sessionStorage.setItem("collector-config-draft:test-token", JSON.stringify({ dataRedaction: false }));
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ keyId: "test-key", dataRedaction: true })));
+  sessionStorage.setItem("collector-config-draft:test-org", JSON.stringify({ dataRedaction: false }));
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ organizationId: "test-org", keyId: "test-key", dataRedaction: true })));
   render(<ServerConfigPage token="test-token" onTokenChanged={vi.fn()} />);
   fireEvent.click(screen.getByRole("button", { name: "生成默认配置" }));
   await waitFor(() => expect(screen.getByRole("checkbox", { name: "数据脱敏" })).not.toBeChecked());
-  expect(JSON.parse(sessionStorage.getItem("collector-config-draft:test-token") || "null").dataRedaction).toBe(false);
+  expect(JSON.parse(sessionStorage.getItem("collector-config-draft:test-org") || "null").dataRedaction).toBe(false);
 });
